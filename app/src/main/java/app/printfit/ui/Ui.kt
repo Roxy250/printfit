@@ -1,13 +1,24 @@
 package app.printfit.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
+import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,17 +30,18 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -43,33 +55,43 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.layout.Mode
 import app.printfit.layout.PageSize
+import app.printfit.layout.Placement
 import app.printfit.pdf.Reencode
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
-import androidx.compose.foundation.isSystemInDarkTheme
 
 private val Dark = darkColorScheme(
     primary = Color.White, onPrimary = Color.Black,
@@ -91,19 +113,49 @@ fun PrintFitTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) Dark else Light, content = content)
 }
 
+private fun shareIntent(uri: Uri): Intent =
+    Intent.createChooser(
+        Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        },
+        "Share PDF",
+    )
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PrintFitApp(vm: AppViewModel) {
+    val ctx: Context = LocalContext.current
     val s = vm.settings
     val items = vm.items
     val placements = remember(items, s) { Layouter.layout(items.map { it.dim }, s) }
     val pages = Layouter.pageCount(placements)
     var pageIdx by remember { mutableIntStateOf(0) }
     if (pageIdx >= pages) pageIdx = maxOf(0, pages - 1)
+    var editingId by remember { mutableStateOf<Long?>(null) }
+    var pendingShare by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.addUris(it) }
-    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) vm.export(uri)
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) vm.save(pendingShare) else vm.message = "Storage permission is needed to save into Documents/PrintFit"
+    }
+    fun trySave(share: Boolean) {
+        val needsPermission = Build.VERSION.SDK_INT < 29 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        if (needsPermission) {
+            pendingShare = share
+            permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else vm.save(share)
+    }
+
+    // Open the share sheet once after "Save & share".
+    val saved = vm.saved
+    LaunchedEffect(saved) {
+        if (saved != null && saved.autoShare) {
+            ctx.startActivity(shareIntent(saved.uri))
+            vm.shareConsumed()
+        }
     }
 
     val dupIds = remember(items) {
@@ -112,7 +164,7 @@ fun PrintFitApp(vm: AppViewModel) {
     }
     if (vm.pendingDups.isNotEmpty()) {
         val n = vm.pendingDups.size
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { vm.resolveDups(false) },
             title = { Text("Duplicate images") },
             text = { Text(if (n == 1) "1 image is identical to one already added." else "$n images are identical to ones already added.") },
@@ -121,26 +173,26 @@ fun PrintFitApp(vm: AppViewModel) {
         )
     }
 
+    val editing = items.firstOrNull { it.id == editingId }
+    if (editingId != null && editing == null) editingId = null
+    if (editing != null) ItemEditor(vm, editing, s.mode == Mode.SHELF) { editingId = null }
+
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("PrintFit", fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Button(
-                    enabled = items.isNotEmpty() && vm.progress == null,
-                    onClick = { saver.launch("PrintFit.pdf") },
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text("Export PDF") }
-            }
+            Text("PrintFit", fontSize = 26.sp, fontWeight = FontWeight.Bold)
 
             vm.progress?.let { (d, t) ->
                 LinearProgressIndicator(progress = { if (t == 0) 0f else d / t.toFloat() }, modifier = Modifier.fillMaxWidth())
             }
             vm.message?.let { m ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(m, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(m, Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (vm.saved != null && m.startsWith("Saved")) {
+                        TextButton(onClick = { ctx.startActivity(shareIntent(vm.saved!!.uri)) }) { Text("Share") }
+                    }
                     TextButton(onClick = { vm.message = null }) { Text("OK") }
                 }
             }
@@ -171,22 +223,39 @@ fun PrintFitApp(vm: AppViewModel) {
             }
 
             if (items.isNotEmpty()) {
+                Text("Tap an image to crop, flip, rotate or resize it", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(items, key = { it.id }) { it ->
+                    items(items, key = { it.id }) { item ->
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Image(
-                                it.thumb.asImageBitmap(), null,
-                                Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+                                vm.display(item).asImageBitmap(), null,
+                                Modifier.size(76.dp).clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable { editingId = item.id },
                                 contentScale = ContentScale.Fit,
                             )
-                            if (it.id in dupIds) Text("duplicate", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Row {
-                                TextButton(onClick = { vm.rotate(it.id) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp), modifier = Modifier.height(32.dp)) { Text("⟳") }
-                                TextButton(onClick = { vm.remove(it.id) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp), modifier = Modifier.height(32.dp)) { Text("✕") }
-                            }
+                            val tag = buildList {
+                                if (item.id in dupIds) add("duplicate")
+                                if (!item.crop.isFull) add("cropped")
+                            }.joinToString(" · ")
+                            if (tag.isNotEmpty()) Text(tag, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
+            }
+
+            // ---- Save
+            Section("Save")
+            Text("PDFs are saved in Documents/PrintFit on your phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = items.isNotEmpty() && vm.progress == null,
+                    onClick = { trySave(false) }, shape = RoundedCornerShape(10.dp),
+                ) { Text("Save PDF") }
+                OutlinedButton(
+                    enabled = items.isNotEmpty() && vm.progress == null,
+                    onClick = { trySave(true) }, shape = RoundedCornerShape(10.dp),
+                ) { Text("Save & share") }
             }
 
             // ---- Paper
@@ -199,8 +268,8 @@ fun PrintFitApp(vm: AppViewModel) {
             }
             if (s.page.name == "Custom") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MmField("Width mm", s.page.wMm, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(wMm = it)) }
-                    MmField("Height mm", s.page.hMm, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(hMm = it)) }
+                    NumField("Width mm", s.page.wMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(wMm = it)) }
+                    NumField("Height mm", s.page.hMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(hMm = it)) }
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -242,8 +311,10 @@ fun PrintFitApp(vm: AppViewModel) {
     }
 }
 
+// ------------------------------------------------------------------ preview
+
 @Composable
-private fun Preview(vm: AppViewModel, placements: List<app.printfit.layout.Placement>, pageIdx: Int, s: LayoutSettings) {
+private fun Preview(vm: AppViewModel, placements: List<Placement>, pageIdx: Int, s: LayoutSettings) {
     val cs = MaterialTheme.colorScheme
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
     val items = vm.items
@@ -255,20 +326,201 @@ private fun Preview(vm: AppViewModel, placements: List<app.printfit.layout.Place
                 val c = cv.nativeCanvas
                 for (pl in placements) {
                     if (pl.page != pageIdx) continue
-                    val it = items.getOrNull(pl.index) ?: continue
-                    val rot = (it.totalRot + pl.packRot) % 360
+                    val item = items.getOrNull(pl.index) ?: continue
+                    val bmp = vm.display(item)
+                    val cr = item.crop
+                    val src = Rect(
+                        (cr.l * bmp.width).roundToInt(), (cr.t * bmp.height).roundToInt(),
+                        (cr.r * bmp.width).roundToInt(), (cr.b * bmp.height).roundToInt(),
+                    )
+                    // Box before the pack rotation.
+                    val pre = pl.packRot % 180 != 0
+                    val bw = (if (pre) pl.h else pl.w) * k
+                    val bh = (if (pre) pl.w else pl.h) * k
                     c.save()
                     c.translate((pl.x + pl.w / 2) * k, (pl.y + pl.h / 2) * k)
-                    c.rotate(rot.toFloat())
-                    val dw = (if (rot % 180 == 0) pl.w else pl.h) * k
-                    val dh = (if (rot % 180 == 0) pl.h else pl.w) * k
-                    c.drawBitmap(it.thumb, null, RectF(-dw / 2, -dh / 2, dw / 2, dh / 2), paint)
+                    c.rotate(pl.packRot.toFloat())
+                    c.drawBitmap(bmp, src, RectF(-bw / 2, -bh / 2, bw / 2, bh / 2), paint)
                     c.restore()
                 }
             }
         }
     }
 }
+
+// ------------------------------------------------------------------ editor
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ItemEditor(vm: AppViewModel, item: Item, shelfMode: Boolean, onClose: () -> Unit) {
+    val bmp = vm.display(item)
+    val ar = bmp.width / bmp.height.toFloat()
+    var aspect by remember(item.id) { mutableStateOf<Float?>(null) }
+    var inches by remember(item.id) { mutableStateOf(false) }
+    var sizeText by remember(item.id) {
+        mutableStateOf(item.sizeMm?.let { it.roundToInt().toString() } ?: "")
+    }
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(
+                Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Edit image", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    Button(onClick = onClose, shape = RoundedCornerShape(10.dp)) { Text("Done") }
+                }
+
+                CropCanvas(bmp, item.crop, aspect, ar) { vm.setCrop(item.id, it) }
+
+                Text("Crop shape", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Chip("Free", aspect == null) { aspect = null }
+                    for ((label, w, h) in listOf(Triple("1:1", 1f, 1f), Triple("4:3", 4f, 3f), Triple("3:2", 3f, 2f), Triple("16:9", 16f, 9f), Triple("A4", 297f, 210f))) {
+                        // Match the picture's orientation (landscape picture -> landscape crop).
+                        val a = if (ar >= 1f) max(w / h, h / w) else min(w / h, h / w)
+                        Chip(label, aspect != null && abs(aspect!! - a) < 0.001f) {
+                            aspect = a
+                            vm.setCrop(item.id, fitAspect(a, ar))
+                        }
+                    }
+                    Chip("Reset", false) { aspect = null; vm.setCrop(item.id, Crop()) }
+                }
+
+                Text("Orientation", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.rotate(item.id) }, shape = RoundedCornerShape(10.dp)) { Text("⟳ Rotate") }
+                    OutlinedButton(onClick = { vm.flipH(item.id) }, shape = RoundedCornerShape(10.dp)) { Text("↔ Flip") }
+                    OutlinedButton(onClick = { vm.flipV(item.id) }, shape = RoundedCornerShape(10.dp)) { Text("↕ Flip") }
+                }
+
+                Text("Print size (longest side)", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = sizeText,
+                        onValueChange = { t ->
+                            sizeText = t
+                            val v = t.toFloatOrNull()
+                            if (t.isBlank()) vm.setSize(item.id, null)
+                            else if (v != null && v > 0f) vm.setSize(item.id, if (inches) v * 25.4f else v)
+                        },
+                        label = { Text(if (inches) "inches" else "mm") },
+                        placeholder = { Text("Auto") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Chip("mm", !inches) {
+                        if (inches) { inches = false; sizeText = item.sizeMm?.let { fmt(it) } ?: "" }
+                    }
+                    Chip("in", inches) {
+                        if (!inches) { inches = true; sizeText = item.sizeMm?.let { fmt(it / 25.4f) } ?: "" }
+                    }
+                }
+                Text(
+                    if (shelfMode) "Leave empty to use the global size." else "Used in Tight pack mode only (Grid fits images to cells).",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                OutlinedButton(
+                    onClick = { vm.remove(item.id); onClose() },
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("Remove image") }
+            }
+        }
+    }
+}
+
+private fun fmt(v: Float): String = if (abs(v - v.roundToInt()) < 0.05f) v.roundToInt().toString() else "%.1f".format(java.util.Locale.US, v)
+
+/** Largest centred crop with pixel aspect [a] (w/h) inside a picture with aspect [ar]. */
+private fun fitAspect(a: Float, ar: Float): Crop {
+    val w: Float
+    val h: Float
+    if (ar >= a) { h = 1f; w = a / ar } else { w = 1f; h = ar / a }
+    return Crop((1f - w) / 2f, (1f - h) / 2f, (1f + w) / 2f, (1f + h) / 2f)
+}
+
+private const val MIN_CROP = 0.05f
+
+private fun hitTest(c: Crop, x: Float, y: Float): Int {
+    val tol = 0.09f
+    val corners = listOf(1 to Offset(c.l, c.t), 2 to Offset(c.r, c.t), 3 to Offset(c.l, c.b), 4 to Offset(c.r, c.b))
+    var best = 0
+    var bestD = tol
+    for ((m, p) in corners) {
+        val d = max(abs(p.x - x), abs(p.y - y))
+        if (d < bestD) { bestD = d; best = m }
+    }
+    if (best != 0) return best
+    return if (x in c.l..c.r && y in c.t..c.b) 5 else 0
+}
+
+/** [mode]: 1..4 = corners TL TR BL BR, 5 = move. [aspect] = pixel w/h or null, [ar] = picture w/h. */
+private fun dragCrop(c: Crop, mode: Int, dx: Float, dy: Float, aspect: Float?, ar: Float): Crop {
+    if (mode == 5) {
+        val nl = (c.l + dx).coerceIn(0f, 1f - c.w)
+        val nt = (c.t + dy).coerceIn(0f, 1f - c.h)
+        return Crop(nl, nt, nl + c.w, nt + c.h)
+    }
+    if (mode !in 1..4) return c
+    val sx = if (mode == 1 || mode == 3) -1f else 1f
+    val sy = if (mode == 1 || mode == 2) -1f else 1f
+    val ax = if (sx < 0) c.r else c.l // anchor = opposite corner
+    val ay = if (sy < 0) c.b else c.t
+    val mx = (if (sx < 0) c.l else c.r) + dx
+    val my = (if (sy < 0) c.t else c.b) + dy
+    val maxW = if (sx > 0) 1f - ax else ax
+    val maxH = if (sy > 0) 1f - ay else ay
+    var w = ((mx - ax) * sx).coerceIn(MIN_CROP, maxW)
+    var h = ((my - ay) * sy).coerceIn(MIN_CROP, maxH)
+    if (aspect != null) {
+        h = w * ar / aspect
+        if (h > maxH) { h = maxH; w = h * aspect / ar }
+        if (w > maxW) { w = maxW; h = w * ar / aspect }
+    }
+    val x2 = ax + sx * w
+    val y2 = ay + sy * h
+    return Crop(min(ax, x2), min(ay, y2), max(ax, x2), max(ay, y2))
+}
+
+@Composable
+private fun CropCanvas(bmp: Bitmap, crop: Crop, aspect: Float?, ar: Float, onCrop: (Crop) -> Unit) {
+    val cropNow by rememberUpdatedState(crop)
+    val aspectNow by rememberUpdatedState(aspect)
+    val onCropNow by rememberUpdatedState(onCrop)
+    val image = remember(bmp) { bmp.asImageBitmap() }
+    Canvas(
+        Modifier.fillMaxWidth().aspectRatio(ar).clip(RoundedCornerShape(6.dp))
+            .pointerInput(Unit) {
+                var mode = 0
+                detectDragGestures(
+                    onDragStart = { p -> mode = hitTest(cropNow, p.x / size.width, p.y / size.height) },
+                    onDrag = { change, d ->
+                        change.consume()
+                        onCropNow(dragCrop(cropNow, mode, d.x / size.width, d.y / size.height, aspectNow, ar))
+                    },
+                )
+            },
+    ) {
+        drawImage(image, dstSize = androidx.compose.ui.unit.IntSize(size.width.roundToInt(), size.height.roundToInt()))
+        val c = crop
+        val l = c.l * size.width; val t = c.t * size.height
+        val r = c.r * size.width; val b = c.b * size.height
+        val shade = Color.Black.copy(alpha = 0.6f)
+        drawRect(shade, Offset(0f, 0f), Size(size.width, t))
+        drawRect(shade, Offset(0f, b), Size(size.width, size.height - b))
+        drawRect(shade, Offset(0f, t), Size(l, b - t))
+        drawRect(shade, Offset(r, t), Size(size.width - r, b - t))
+        drawRect(Color.White, Offset(l, t), Size(r - l, b - t), style = Stroke(2.dp.toPx()))
+        val hs = 7.dp.toPx()
+        for (p in listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)))
+            drawRect(Color.White, Offset(p.x - hs, p.y - hs), Size(hs * 2, hs * 2))
+    }
+}
+
+// ------------------------------------------------------------------ small pieces
 
 @Composable
 private fun Section(t: String) {
@@ -293,23 +545,20 @@ private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPoin
     Column {
         Row {
             Text(label, Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                (if (steps > 0 || unit.isEmpty()) value.roundToInt().toString() else value.roundToInt().toString()) + if (unit.isEmpty()) "" else " $unit",
-                fontSize = 13.sp,
-            )
+            Text(value.roundToInt().toString() + if (unit.isEmpty()) "" else " $unit", fontSize = 13.sp)
         }
         Slider(value, { onChange(if (steps > 0) it else Math.round(it).toFloat()) }, valueRange = range, steps = steps)
     }
 }
 
 @Composable
-private fun MmField(label: String, value: Float, modifier: Modifier, onValid: (Float) -> Unit) {
+private fun NumField(label: String, value: Float, lo: Float, hi: Float, modifier: Modifier, onValid: (Float) -> Unit) {
     var text by remember { mutableStateOf(value.roundToInt().toString()) }
     OutlinedTextField(
         value = text,
         onValueChange = { t ->
             text = t
-            t.toFloatOrNull()?.takeIf { it in 50f..2000f }?.let(onValid)
+            t.toFloatOrNull()?.takeIf { it in lo..hi }?.let(onValid)
         },
         label = { Text(label) },
         singleLine = true,

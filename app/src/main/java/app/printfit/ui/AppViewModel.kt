@@ -1,12 +1,19 @@
 package app.printfit.ui
 
 import android.app.Application
+import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +26,21 @@ import app.printfit.pdf.Exporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Crop as fractions (0..1) of the rotated+flipped picture, measured from its top-left. */
+data class Crop(val l: Float = 0f, val t: Float = 0f, val r: Float = 1f, val b: Float = 1f) {
+    val w: Float get() = r - l
+    val h: Float get() = b - t
+    val isFull: Boolean get() = l <= 0f && t <= 0f && r >= 1f && b >= 1f
+    fun cw() = Crop(1f - b, l, 1f - t, r)
+    fun ccw() = Crop(t, 1f - r, b, 1f - l)
+    fun flipH() = Crop(1f - r, t, 1f - l, b)
+    fun flipV() = Crop(l, 1f - b, r, 1f - t)
+}
 
 data class Item(
     val id: Long,
@@ -30,10 +52,21 @@ data class Item(
     val userRot: Int = 0,
     /** SHA-256 of the file bytes; identical files share a hash even if renamed. */
     val hash: String = "",
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val crop: Crop = Crop(),
+    /** Per-image print size (longest side, mm) used by tight pack; null = use the global size. */
+    val sizeMm: Float? = null,
 ) {
     val totalRot: Int get() = (exifRot + userRot) % 360
-    val dim: Dim get() = if (totalRot % 180 == 0) Dim(rawW.toFloat(), rawH.toFloat()) else Dim(rawH.toFloat(), rawW.toFloat())
+    private val rotW: Float get() = if (totalRot % 180 == 0) rawW.toFloat() else rawH.toFloat()
+    private val rotH: Float get() = if (totalRot % 180 == 0) rawH.toFloat() else rawW.toFloat()
+
+    /** Size the layout engine sees: rotated picture, then cropped. */
+    val dim: Dim get() = Dim(rotW * crop.w, rotH * crop.h, sizeMm)
 }
+
+class Saved(val uri: Uri, val name: String, val autoShare: Boolean)
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     var items by mutableStateOf(listOf<Item>())
@@ -44,7 +77,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var message by mutableStateOf<String?>(null)
 
+    /** Last saved PDF (Documents/PrintFit). autoShare = open the share sheet once. */
+    var saved by mutableStateOf<Saved?>(null)
+        private set
+
     private var nextId = 1L
+
+    // ---------------------------------------------------------------- import
 
     /** Duplicates found during the last import, waiting for the user's Skip / Add anyway choice. */
     var pendingDups by mutableStateOf(listOf<Item>())
@@ -97,7 +136,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 else -> 0
             }
             var sample = 1
-            while (maxOf(b.outWidth, b.outHeight) / (sample * 2) >= 360) sample *= 2
+            while (maxOf(b.outWidth, b.outHeight) / (sample * 2) >= 480) sample *= 2
             val o = BitmapFactory.Options().apply { inSampleSize = sample }
             val thumb = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
             if (thumb == null) null else Item(nextId++, uri, b.outWidth, b.outHeight, rot, thumb, hash = sha256(uri))
@@ -106,28 +145,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         null
     }
 
-    fun rotate(id: Long) { items = items.map { if (it.id == id) it.copy(userRot = (it.userRot + 90) % 360) else it } }
+    // ------------------------------------------------------------------ edits
+
+    private fun update(id: Long, f: (Item) -> Item) { items = items.map { if (it.id == id) f(it) else it } }
+
+    /** Rotate the picture 90 degrees clockwise as seen on screen. */
+    fun rotate(id: Long) = update(id) {
+        // Flips are applied after rotation, so with exactly one flip active a visual cw turn is a ccw base turn.
+        val ccw = it.flipH != it.flipV
+        it.copy(userRot = (it.userRot + if (ccw) 270 else 90) % 360, crop = if (ccw) it.crop.ccw() else it.crop.cw())
+    }
+    fun flipH(id: Long) = update(id) { it.copy(flipH = !it.flipH, crop = it.crop.flipH()) }
+    fun flipV(id: Long) = update(id) { it.copy(flipV = !it.flipV, crop = it.crop.flipV()) }
+    fun setCrop(id: Long, c: Crop) = update(id) { it.copy(crop = c) }
+    fun setSize(id: Long, mm: Float?) = update(id) { it.copy(sizeMm = mm) }
     fun remove(id: Long) { items = items.filter { it.id != id } }
     fun clear() { items = emptyList() }
 
-    fun export(target: Uri) {
+    private val displayCache = HashMap<String, Bitmap>()
+
+    /** Thumbnail with rotation and flips applied (no crop): what the user sees and crops. */
+    fun display(it: Item): Bitmap {
+        val key = "${it.id}_${it.totalRot}_${it.flipH}_${it.flipV}"
+        return displayCache.getOrPut(key) {
+            if (it.totalRot == 0 && !it.flipH && !it.flipV) it.thumb else {
+                val m = Matrix()
+                m.postRotate(it.totalRot.toFloat())
+                m.postScale(if (it.flipH) -1f else 1f, if (it.flipV) -1f else 1f)
+                Bitmap.createBitmap(it.thumb, 0, 0, it.thumb.width, it.thumb.height, m, true)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ export
+
+    /** Writes the PDF to Documents/PrintFit (visible in Files / Gallery apps), optionally opening the share sheet. */
+    fun save(share: Boolean) {
         val snapshot = items
+        if (snapshot.isEmpty()) return
         val s = settings
         val opts = exportOpts
         val placements = Layouter.layout(snapshot.map { it.dim }, s)
+        val exportItems = snapshot.map { i ->
+            ExportItem(i.uri, i.rawW, i.rawH, i.totalRot, i.flipH, i.flipV, i.crop.l, i.crop.t, i.crop.r, i.crop.b)
+        }
         progress = 0 to snapshot.size
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val cr = getApplication<Application>().contentResolver
-                val out = cr.openOutputStream(target, "w") ?: error("Cannot open output")
-                out.use {
-                    Exporter.export(
-                        cr,
-                        snapshot.map { i -> ExportItem(i.uri, i.rawW, i.rawH, i.totalRot) },
-                        placements, s, opts, it,
-                    ) { d, t -> progress = d to t }
+                val app = getApplication<Application>()
+                val cr = app.contentResolver
+                val name = "PrintFit_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".pdf"
+                val report = { d: Int, t: Int -> progress = d to t }
+                val uri: Uri
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val v = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/PrintFit")
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val u = cr.insert(MediaStore.Files.getContentUri("external"), v) ?: error("Cannot create file")
+                    try {
+                        (cr.openOutputStream(u) ?: error("Cannot open output")).use {
+                            Exporter.export(cr, exportItems, placements, s, opts, it, report)
+                        }
+                    } catch (e: Throwable) {
+                        cr.delete(u, null, null)
+                        throw e
+                    }
+                    cr.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    uri = u
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "PrintFit")
+                    dir.mkdirs()
+                    val f = File(dir, name)
+                    f.outputStream().use { Exporter.export(cr, exportItems, placements, s, opts, it, report) }
+                    MediaScannerConnection.scanFile(app, arrayOf(f.path), arrayOf("application/pdf"), null)
+                    uri = FileProvider.getUriForFile(app, app.packageName + ".files", f)
                 }
-                message = "PDF saved"
+                saved = Saved(uri, name, share)
+                message = "Saved to Documents/PrintFit/$name"
             } catch (e: Throwable) {
                 message = "Export failed: ${e.message}"
             } finally {
@@ -135,4 +233,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** Call after the share sheet has been opened so it is not opened again on recomposition. */
+    fun shareConsumed() { saved = saved?.let { Saved(it.uri, it.name, false) } }
 }

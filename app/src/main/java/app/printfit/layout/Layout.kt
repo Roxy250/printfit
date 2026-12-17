@@ -41,7 +41,7 @@ data class LayoutSettings(
 }
 
 /** An item as the layout sees it: displayed size (after user/EXIF rotation), only the aspect matters. */
-data class Dim(val w: Float, val h: Float)
+data class Dim(val w: Float, val h: Float, val sizeMm: Float? = null)
 
 /** Position on a page, mm, origin top-left. packRot = 0 or 90 (extra clockwise rotation added by the packer). */
 data class Placement(
@@ -105,7 +105,7 @@ object Layouter {
             var h = d.h
             var rot = 0
             if (s.autoRotate && h > w) { w = d.h; h = d.w; rot = 90 }
-            val sc0 = s.shelfSizeMm / max(w, h)
+            val sc0 = (d.sizeMm ?: s.shelfSizeMm) / max(w, h)
             w *= sc0; h *= sc0
             val clamp = min(1f, min(uw / w, uh / h))
             Sized(i, w * clamp, h * clamp, rot)

@@ -27,8 +27,15 @@ enum class Reencode(val label: String, val jpegQuality: Int) {
 /** dpiCap = 0 means "original pixels": nothing is ever downsampled. */
 data class ExportOptions(val dpiCap: Int = 0, val reencode: Reencode = Reencode.JPEG95)
 
-/** Source image for export. [totalRot] = EXIF + user rotation, clockwise degrees. */
-class ExportItem(val uri: Uri, val rawW: Int, val rawH: Int, val totalRot: Int)
+/**
+ * Source image for export. [totalRot] = EXIF + user rotation (clockwise degrees), then flips,
+ * then crop (fractions of the rotated+flipped picture, from its top-left).
+ */
+class ExportItem(
+    val uri: Uri, val rawW: Int, val rawH: Int, val totalRot: Int,
+    val flipH: Boolean = false, val flipV: Boolean = false,
+    val cl: Float = 0f, val ct: Float = 0f, val cr: Float = 1f, val cb: Float = 1f,
+)
 
 object Exporter {
     /**
@@ -54,14 +61,21 @@ object Exporter {
             val draws = ArrayList<PdfWriter.Draw>()
             for (pl in byPage[p].orEmpty()) {
                 val it = items[pl.index]
-                val rot = (it.totalRot + pl.packRot) % 360
-                val imgId = embed(cr, pdf, it, pl, rot, opts)
-                // Box in pt; displayed w/h of the placement, y flipped to PDF origin (bottom-left).
+                // Box before the pack rotation, and the size of the whole (uncropped) picture in mm.
+                val pre = pl.packRot % 180 != 0
+                val bw = if (pre) pl.h else pl.w
+                val bh = if (pre) pl.w else pl.h
+                val fw = bw / (it.cr - it.cl)
+                val fh = bh / (it.cb - it.ct)
+                val across = if (it.totalRot % 180 == 0) fw else fh // mm covered by the raw image width
+                val effDpi = it.rawW / (across / 25.4f)
+                val imgId = embed(cr, pdf, it, effDpi, opts)
                 val w = pl.w * PdfWriter.MM_TO_PT
                 val h = pl.h * PdfWriter.MM_TO_PT
                 val x = pl.x * PdfWriter.MM_TO_PT
                 val y = phPt - (pl.y * PdfWriter.MM_TO_PT) - h
-                draws.add(PdfWriter.matrix(x, y, w, h, rot, imgId))
+                val ops = PdfWriter.drawOps(x, y, w, h, it.totalRot, it.flipH, it.flipV, pl.packRot, it.cl, it.ct, it.cr, it.cb)
+                draws.add(PdfWriter.Draw(imgId, ops))
                 onProgress(++done, placements.size)
             }
             pdf.page(pwPt, phPt, draws)
@@ -69,11 +83,7 @@ object Exporter {
         pdf.finish()
     }
 
-    private fun embed(cr: ContentResolver, pdf: PdfWriter, it: ExportItem, pl: Placement, rot: Int, o: ExportOptions): Int {
-        // Raw pixel width maps to the placed width unless the total rotation is 90/270.
-        val quarter = rot % 180 != 0
-        val placedWAlongRawW = if (quarter) pl.h else pl.w
-        val effDpi = it.rawW / (placedWAlongRawW / 25.4f)
+    private fun embed(cr: ContentResolver, pdf: PdfWriter, it: ExportItem, effDpi: Float, o: ExportOptions): Int {
         val needsDownsample = o.dpiCap > 0 && effDpi > o.dpiCap * 1.05f
 
         if (!needsDownsample) {

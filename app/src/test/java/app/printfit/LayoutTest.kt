@@ -33,5 +33,10 @@ class LayoutTest {
         assertEquals(2, Layouter.pageCount(p))
     }
 
+    @Test fun perImageSizeOverridesGlobal() {
+        val p = Layouter.layout(listOf(Dim(100f, 50f, 40f)), LayoutSettings(shelfSizeMm = 120f, reorder = false))
+        assertEquals(40f, p[0].w, 0.01f)
+    }
+
     @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }
 }

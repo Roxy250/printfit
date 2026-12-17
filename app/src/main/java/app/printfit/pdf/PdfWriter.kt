@@ -64,12 +64,13 @@ class PdfWriter(output: OutputStream) {
             body,
         )
 
-    class Draw(val imageId: Int, val a: Float, val b: Float, val c: Float, val d: Float, val e: Float, val f: Float)
+    /** One image on a page. [ops] = PDF operators (cm / clip / cm) emitted between "q" and "/ImN Do". */
+    class Draw(val imageId: Int, val ops: String)
 
     fun page(widthPt: Float, heightPt: Float, draws: List<Draw>) {
         val sb = StringBuilder()
         for ((i, d) in draws.withIndex()) {
-            sb.append("q ${n(d.a)} ${n(d.b)} ${n(d.c)} ${n(d.d)} ${n(d.e)} ${n(d.f)} cm /Im$i Do Q\n")
+            sb.append("q ${d.ops} /Im$i Do Q\n")
         }
         val bytes = sb.toString().toByteArray(Charsets.ISO_8859_1)
         val contentId = stream("") { it.write(bytes) }
@@ -98,21 +99,51 @@ class PdfWriter(output: OutputStream) {
         out.flush()
     }
 
-    private fun n(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
-        .ifEmpty { "0" }
-
     companion object {
         const val MM_TO_PT = 72f / 25.4f
 
+        private fun n(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
+            .ifEmpty { "0" }.let { if (it == "-0") "0" else it }
+
         /**
-         * Matrix placing the unit-square image into a box (x, y = bottom-left, w x h = displayed box in pt)
-         * rotated clockwise by [rot] degrees (0/90/180/270).
+         * Operators that place an image into the final box (x, y = bottom-left, w x h, all in pt).
+         * Order of edits on the picture: rotate [rot1] clockwise -> flip -> crop -> [packRot] clockwise
+         * (packRot is 0 or 90, added by the layout engine). Crop is a fraction rect in the
+         * rotated+flipped picture, measured from its top-left. Crop is a PDF clip, so JPEG bytes stay untouched.
          */
-        fun matrix(x: Float, y: Float, w: Float, h: Float, rot: Int, imageId: Int): Draw = when (((rot % 360) + 360) % 360) {
-            90 -> Draw(imageId, 0f, -h, w, 0f, x, y + h)
-            180 -> Draw(imageId, -w, 0f, 0f, -h, x + w, y + h)
-            270 -> Draw(imageId, 0f, h, -w, 0f, x + w, y)
-            else -> Draw(imageId, w, 0f, 0f, h, x, y)
+        fun drawOps(
+            x: Float, y: Float, w: Float, h: Float,
+            rot1: Int, flipH: Boolean, flipV: Boolean, packRot: Int,
+            cl: Float, ct: Float, cr: Float, cb: Float,
+        ): String {
+            val pre = packRot % 180 != 0
+            val bw = if (pre) h else w // box before the pack rotation
+            val bh = if (pre) w else h
+            val sb = StringBuilder()
+            if (!pre) sb.append("1 0 0 1 ${n(x)} ${n(y)} cm ") else sb.append("0 -1 1 0 ${n(x)} ${n(y + bw)} cm ")
+            sb.append("0 0 ${n(bw)} ${n(bh)} re W n ")
+
+            val fw = bw / (cr - cl) // size of the whole (uncropped) picture
+            val fh = bh / (cb - ct)
+            val x0 = -cl * fw
+            val y0 = -(1f - cb) * fh
+
+            // Affine on the unit square: X = a*u + c*v + e, Y = b*u + d*v + f.
+            var a = 1f; var b = 0f; var c = 0f; var d = 1f; var e = 0f; var f = 0f
+            fun op(p: Float, q: Float, r: Float, s: Float, t: Float, k: Float) {
+                val na = p * a + q * b; val nc = p * c + q * d; val ne = p * e + q * f + r
+                val nb = s * a + t * b; val nd = s * c + t * d; val nf = s * e + t * f + k
+                a = na; b = nb; c = nc; d = nd; e = ne; f = nf
+            }
+            when (((rot1 % 360) + 360) % 360) {
+                90 -> op(0f, 1f, 0f, -1f, 0f, 1f)
+                180 -> op(-1f, 0f, 1f, 0f, -1f, 1f)
+                270 -> op(0f, -1f, 1f, 1f, 0f, 0f)
+            }
+            if (flipH) op(-1f, 0f, 1f, 0f, 1f, 0f)
+            if (flipV) op(1f, 0f, 0f, 0f, -1f, 1f)
+            sb.append("${n(a * fw)} ${n(b * fh)} ${n(c * fw)} ${n(d * fh)} ${n(x0 + e * fw)} ${n(y0 + f * fh)} cm")
+            return sb.toString()
         }
     }
 }
