@@ -1,0 +1,37 @@
+package app.printfit
+
+import app.printfit.layout.Dim
+import app.printfit.layout.LayoutSettings
+import app.printfit.layout.Layouter
+import app.printfit.layout.Mode
+import app.printfit.pdf.JpegInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LayoutTest {
+    private val dims = List(10) { Dim(85.6f, 54f) } + List(4) { Dim(30f, 40f) }
+
+    @Test fun shelfStaysInBoundsAndDoesNotOverlap() {
+        val s = LayoutSettings(shelfSizeMm = 85.6f)
+        val p = Layouter.layout(dims, s)
+        assertEquals(dims.size, p.size)
+        for (a in p) {
+            assertTrue(a.x >= s.marginMm - 0.01f && a.x + a.w <= s.pageW - s.marginMm + 0.01f)
+            assertTrue(a.y >= s.marginMm - 0.01f && a.y + a.h <= s.pageH - s.marginMm + 0.01f)
+        }
+        for (a in p) for (b in p) if (a.index < b.index && a.page == b.page) {
+            val overlap = a.x < b.x + b.w - 0.01f && b.x < a.x + a.w - 0.01f &&
+                a.y < b.y + b.h - 0.01f && b.y < a.y + a.h - 0.01f
+            assertTrue("overlap $a $b", !overlap)
+        }
+    }
+
+    @Test fun gridFillsSlotsPerPage() {
+        val p = Layouter.layout(dims, LayoutSettings(mode = Mode.GRID, cols = 2, rows = 4))
+        assertEquals(2, Layouter.pageCount(p))
+    }
+
+    @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }
+}
