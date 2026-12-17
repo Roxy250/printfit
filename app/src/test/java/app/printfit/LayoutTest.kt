@@ -38,5 +38,19 @@ class LayoutTest {
         assertEquals(40f, p[0].w, 0.01f)
     }
 
+    @Test fun resolveKeepsFixedOrientationWhenAutoIsOff() {
+        val s = LayoutSettings(autoOrientation = false, landscape = true)
+        assertEquals(true, Layouter.resolve(dims, s).landscape)
+    }
+
+    @Test fun resolvePicksFewerPages() {
+        // Wide strips at full page width: landscape pages hold more of them per page than portrait.
+        val wide = List(6) { Dim(280f, 40f) }
+        val s = LayoutSettings(shelfSizeMm = 280f, marginMm = 5f, gapMm = 2f)
+        val r = Layouter.resolve(wide, s)
+        val pages = Layouter.pageCount(Layouter.layout(wide, r))
+        assertTrue(pages <= Layouter.pageCount(Layouter.layout(wide, s.copy(landscape = false))))
+    }
+
     @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }
 }

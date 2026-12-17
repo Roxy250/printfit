@@ -183,9 +183,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun save(share: Boolean) {
         val snapshot = items
         if (snapshot.isEmpty()) return
-        val s = settings
+        val dims = snapshot.map { it.dim }
+        val s = Layouter.resolve(dims, settings) // fixes automatic orientation, same as the preview
         val opts = exportOpts
-        val placements = Layouter.layout(snapshot.map { it.dim }, s)
+        val placements = Layouter.layout(dims, s)
         val exportItems = snapshot.map { i ->
             ExportItem(i.uri, i.rawW, i.rawH, i.totalRot, i.flipH, i.flipV, i.crop.l, i.crop.t, i.crop.r, i.crop.b)
         }

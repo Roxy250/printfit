@@ -67,19 +67,43 @@ class PdfWriter(output: OutputStream) {
     /** One image on a page. [ops] = PDF operators (cm / clip / cm) emitted between "q" and "/ImN Do". */
     class Draw(val imageId: Int, val ops: String)
 
-    fun page(widthPt: Float, heightPt: Float, draws: List<Draw>) {
+    private var fontId = 0
+
+    private fun font(): Int {
+        if (fontId == 0) {
+            fontId = reserve()
+            begin(fontId)
+            raw("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\n")
+            end()
+        }
+        return fontId
+    }
+
+    /**
+     * [label] = tiny centred page number (grey Helvetica) with its baseline [labelBaselinePt] above the bottom edge.
+     */
+    fun page(
+        widthPt: Float, heightPt: Float, draws: List<Draw>,
+        label: String? = null, labelSizePt: Float = 6f, labelBaselinePt: Float = 10f,
+    ) {
         val sb = StringBuilder()
         for ((i, d) in draws.withIndex()) {
             sb.append("q ${d.ops} /Im$i Do Q\n")
         }
+        if (label != null) {
+            val x = (widthPt - helveticaWidth(label) * labelSizePt) / 2f
+            sb.append("BT /F1 ${n(labelSizePt)} Tf 0.5 g ${n(x)} ${n(labelBaselinePt)} Td ($label) Tj ET\n")
+        }
         val bytes = sb.toString().toByteArray(Charsets.ISO_8859_1)
         val contentId = stream("") { it.write(bytes) }
+        val fid = if (label != null) font() else 0 // must be written before the page object starts
         val id = reserve()
         begin(id)
         val xo = draws.withIndex().joinToString(" ") { (i, d) -> "/Im$i ${d.imageId} 0 R" }
+        val fontRes = if (label != null) " /Font << /F1 $fid 0 R >>" else ""
         raw(
             "<< /Type /Page /Parent $pagesId 0 R /MediaBox [0 0 ${n(widthPt)} ${n(heightPt)}] " +
-                "/Resources << /XObject << $xo >> >> /Contents $contentId 0 R >>\n",
+                "/Resources << /XObject << $xo >>$fontRes >> /Contents $contentId 0 R >>\n",
         )
         end()
         pageIds.add(id)
@@ -101,6 +125,9 @@ class PdfWriter(output: OutputStream) {
 
     companion object {
         const val MM_TO_PT = 72f / 25.4f
+
+        /** Width of [s] in em for Helvetica digits, space and slash (all a page number needs). */
+        fun helveticaWidth(s: String): Float = s.sumOf { ch -> if (ch == ' ' || ch == '/') 0.278 else 0.556 }.toFloat()
 
         private fun n(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
             .ifEmpty { "0" }.let { if (it == "-0") "0" else it }

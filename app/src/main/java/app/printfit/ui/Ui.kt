@@ -21,6 +21,8 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -47,7 +50,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -74,7 +78,9 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -85,6 +91,7 @@ import androidx.core.content.ContextCompat
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.layout.Mode
+import app.printfit.layout.PageNumber
 import app.printfit.layout.PageSize
 import app.printfit.layout.Placement
 import app.printfit.pdf.Reencode
@@ -129,12 +136,18 @@ fun PrintFitApp(vm: AppViewModel) {
     val ctx: Context = LocalContext.current
     val s = vm.settings
     val items = vm.items
-    val placements = remember(items, s) { Layouter.layout(items.map { it.dim }, s) }
+    val dims = remember(items) { items.map { it.dim } }
+    // Automatic orientation: the page may be flipped to portrait/landscape, whichever needs fewer pages.
+    val rs = remember(dims, s) { Layouter.resolve(dims, s) }
+    val placements = remember(dims, rs) { Layouter.layout(dims, rs) }
     val pages = Layouter.pageCount(placements)
     var pageIdx by remember { mutableIntStateOf(0) }
     if (pageIdx >= pages) pageIdx = maxOf(0, pages - 1)
     var editingId by remember { mutableStateOf<Long?>(null) }
     var pendingShare by remember { mutableStateOf(false) }
+    var tab by remember { mutableIntStateOf(0) }
+    var showPaper by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.addUris(it) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
@@ -176,11 +189,14 @@ fun PrintFitApp(vm: AppViewModel) {
     val editing = items.firstOrNull { it.id == editingId }
     if (editingId != null && editing == null) editingId = null
     if (editing != null) ItemEditor(vm, editing, s.mode == Mode.SHELF) { editingId = null }
+    if (showPaper) PaperDialog(vm) { showPaper = false }
+    if (showSettings) SettingsDialog(vm) { showSettings = false }
 
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("PrintFit", fontSize = 26.sp, fontWeight = FontWeight.Bold)
 
@@ -189,7 +205,7 @@ fun PrintFitApp(vm: AppViewModel) {
             }
             vm.message?.let { m ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(m, Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(m, Modifier.weight(1f), fontSize = 13.sp, color = subtle)
                     if (vm.saved != null && m.startsWith("Saved")) {
                         TextButton(onClick = { ctx.startActivity(shareIntent(vm.saved!!.uri)) }) { Text("Share") }
                     }
@@ -197,116 +213,192 @@ fun PrintFitApp(vm: AppViewModel) {
                 }
             }
 
-            // ---- Preview
+            // ---- Preview (always visible) + a slim page counter right under it
             if (items.isEmpty()) {
                 Box(
-                    Modifier.fillMaxWidth().aspectRatio(s.pageW / s.pageH).clip(RoundedCornerShape(12.dp))
+                    Modifier.fillMaxWidth().aspectRatio(rs.pageW / rs.pageH).clip(RoundedCornerShape(12.dp))
                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
                         .clickable { picker.launch(arrayOf("image/*")) },
                     contentAlignment = Alignment.Center,
-                ) { Text("Tap to add images", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                ) { Text("Tap to add images", color = subtle) }
             } else {
-                Preview(vm, placements, pageIdx, s)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(enabled = pageIdx > 0, onClick = { pageIdx-- }) { Text("‹ Prev") }
-                    Text(
-                        "Page ${pageIdx + 1} / $pages  ·  ${items.size} images  ·  ${(Layouter.fill(placements, s) * 100).roundToInt()}% filled",
-                        Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    TextButton(enabled = pageIdx < pages - 1, onClick = { pageIdx++ }) { Text("Next ›") }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { picker.launch(arrayOf("image/*")) }, shape = RoundedCornerShape(10.dp)) { Text("+ Add images") }
-                if (items.isNotEmpty()) OutlinedButton(onClick = { vm.clear() }, shape = RoundedCornerShape(10.dp)) { Text("Clear") }
-            }
-
-            if (items.isNotEmpty()) {
-                Text("Tap an image to crop, flip, rotate or resize it", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(items, key = { it.id }) { item ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Image(
-                                vm.display(item).asImageBitmap(), null,
-                                Modifier.size(76.dp).clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .clickable { editingId = item.id },
-                                contentScale = ContentScale.Fit,
-                            )
-                            val tag = buildList {
-                                if (item.id in dupIds) add("duplicate")
-                                if (!item.crop.isFull) add("cropped")
-                            }.joinToString(" · ")
-                            if (tag.isNotEmpty()) Text(tag, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Preview(vm, placements, pageIdx, pages, rs)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "‹", Modifier.clickable(enabled = pageIdx > 0) { pageIdx-- }.padding(horizontal = 14.dp, vertical = 2.dp),
+                            fontSize = 18.sp, color = if (pageIdx > 0) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
+                        )
+                        Text(
+                            "Page ${pageIdx + 1} / $pages  ·  ${items.size} images  ·  ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled",
+                            Modifier.weight(1f), fontSize = 11.sp, color = subtle, textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            "›", Modifier.clickable(enabled = pageIdx < pages - 1) { pageIdx++ }.padding(horizontal = 14.dp, vertical = 2.dp),
+                            fontSize = 18.sp, color = if (pageIdx < pages - 1) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
+                        )
                     }
                 }
             }
 
-            // ---- Save
-            Section("Save")
-            Text("PDFs are saved in Documents/PrintFit on your phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    enabled = items.isNotEmpty() && vm.progress == null,
-                    onClick = { trySave(false) }, shape = RoundedCornerShape(10.dp),
-                ) { Text("Save PDF") }
-                OutlinedButton(
-                    enabled = items.isNotEmpty() && vm.progress == null,
-                    onClick = { trySave(true) }, shape = RoundedCornerShape(10.dp),
-                ) { Text("Save & share") }
+            // ---- Tabs
+            TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
+                for ((i, name) in listOf("Images", "Layout", "Save").withIndex())
+                    Tab(selected = tab == i, onClick = { tab = i }, text = { Text(name) })
             }
 
-            // ---- Paper
-            Section("Paper")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (p in PageSize.presets) Chip(p.name, s.page.name == p.name) { vm.settings = s.copy(page = p) }
-                Chip("Custom", s.page.name == "Custom") {
-                    if (s.page.name != "Custom") vm.settings = s.copy(page = PageSize("Custom", s.page.wMm, s.page.hMm))
+            when (tab) {
+                0 -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { picker.launch(arrayOf("image/*")) }, shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) { Text("+ Add images") }
+                        OutlinedButton(
+                            onClick = { showPaper = true }, shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) { Text(s.page.name + " ▾") }
+                        OutlinedButton(
+                            onClick = { showSettings = true }, shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) { Text("Settings") }
+                    }
+                    if (items.isNotEmpty()) {
+                        Text("Tap an image to crop, flip, rotate or resize it", fontSize = 12.sp, color = subtle)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(items, key = { it.id }) { item ->
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Image(
+                                        vm.display(item).asImageBitmap(), null,
+                                        Modifier.size(76.dp).clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .clickable { editingId = item.id },
+                                        contentScale = ContentScale.Fit,
+                                    )
+                                    val tag = buildList {
+                                        if (item.id in dupIds) add("duplicate")
+                                        if (!item.crop.isFull) add("cropped")
+                                    }.joinToString(" · ")
+                                    if (tag.isNotEmpty()) Text(tag, fontSize = 10.sp, color = subtle)
+                                }
+                            }
+                        }
+                        TextButton(onClick = { vm.clear() }) { Text("Clear all images") }
+                    }
                 }
-            }
-            if (s.page.name == "Custom") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    NumField("Width mm", s.page.wMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(wMm = it)) }
-                    NumField("Height mm", s.page.hMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(hMm = it)) }
+
+                1 -> {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("Tight pack", s.mode == Mode.SHELF) { vm.settings = s.copy(mode = Mode.SHELF) }
+                        Chip("Grid", s.mode == Mode.GRID) { vm.settings = s.copy(mode = Mode.GRID) }
+                        Chip("Borderless-safe", s.marginMm <= 2f && s.gapMm <= 1f) { vm.settings = s.copy(marginMm = 2f, gapMm = 1f) }
+                    }
+                    if (s.mode == Mode.SHELF) {
+                        Stepper("Image size (longest side)", s.shelfSizeMm, 20f, 250f, 5f, " mm") { vm.settings = s.copy(shelfSizeMm = it) }
+                    } else {
+                        Stepper("Columns", s.cols.toFloat(), 1f, 6f, 1f, "") { vm.settings = s.copy(cols = it.roundToInt()) }
+                        Stepper("Rows", s.rows.toFloat(), 1f, 8f, 1f, "") { vm.settings = s.copy(rows = it.roundToInt()) }
+                    }
+                    Stepper("Margin", s.marginMm, 0f, 30f, 1f, " mm") { vm.settings = s.copy(marginMm = it) }
+                    Stepper("Gap", s.gapMm, 0f, 20f, 1f, " mm") { vm.settings = s.copy(gapMm = it) }
+                    Text(
+                        "${rs.page.name} ${if (rs.landscape) "landscape" else "portrait"}" + if (s.autoOrientation) " (auto)" else "",
+                        fontSize = 11.sp, color = subtle,
+                    )
                 }
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Chip("Portrait", !s.landscape) { vm.settings = s.copy(landscape = false) }
-                Chip("Landscape", s.landscape) { vm.settings = s.copy(landscape = true) }
-                Chip("Borderless-safe", s.marginMm <= 2f && s.gapMm <= 1f) { vm.settings = s.copy(marginMm = 2f, gapMm = 1f) }
-            }
-            LabeledSlider("Margin", s.marginMm, 0f..30f, "mm") { vm.settings = s.copy(marginMm = it) }
-            LabeledSlider("Gap", s.gapMm, 0f..20f, "mm") { vm.settings = s.copy(gapMm = it) }
 
-            // ---- Layout
-            Section("Layout")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Chip("Tight pack", s.mode == Mode.SHELF) { vm.settings = s.copy(mode = Mode.SHELF) }
-                Chip("Grid", s.mode == Mode.GRID) { vm.settings = s.copy(mode = Mode.GRID) }
-            }
-            if (s.mode == Mode.SHELF) {
-                LabeledSlider("Image size (longest side)", s.shelfSizeMm, 20f..250f, "mm") { vm.settings = s.copy(shelfSizeMm = it) }
-                ToggleRow("Reorder for tighter fit", s.reorder) { vm.settings = s.copy(reorder = it) }
-            } else {
-                LabeledSlider("Columns", s.cols.toFloat(), 1f..6f, "", steps = 4) { vm.settings = s.copy(cols = it.roundToInt()) }
-                LabeledSlider("Rows", s.rows.toFloat(), 1f..8f, "", steps = 6) { vm.settings = s.copy(rows = it.roundToInt()) }
-            }
-            ToggleRow("Auto-rotate to fit", s.autoRotate) { vm.settings = s.copy(autoRotate = it) }
-
-            // ---- Export quality
-            Section("PDF quality")
-            Text("Plain JPEGs are embedded untouched. Resolution cap applies only when an image exceeds it.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for ((label, dpi) in listOf("Original" to 0, "150 dpi" to 150, "300 dpi" to 300, "600 dpi" to 600))
-                    Chip(label, vm.exportOpts.dpiCap == dpi) { vm.exportOpts = vm.exportOpts.copy(dpiCap = dpi) }
-            }
-            Text("When re-encoding is needed:", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (r in Reencode.values()) Chip(r.label, vm.exportOpts.reencode == r) { vm.exportOpts = vm.exportOpts.copy(reencode = r) }
+                else -> {
+                    Text("PDFs are saved in Documents/PrintFit on your phone.", fontSize = 12.sp, color = subtle)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = items.isNotEmpty() && vm.progress == null,
+                            onClick = { trySave(false) }, shape = RoundedCornerShape(10.dp),
+                        ) { Text("Save PDF") }
+                        OutlinedButton(
+                            enabled = items.isNotEmpty() && vm.progress == null,
+                            onClick = { trySave(true) }, shape = RoundedCornerShape(10.dp),
+                        ) { Text("Save & share") }
+                    }
+                }
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ dialogs
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PaperDialog(vm: AppViewModel, onClose: () -> Unit) {
+    val s = vm.settings
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Paper size") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (p in PageSize.presets) Chip(p.name, s.page.name == p.name) { vm.settings = s.copy(page = p) }
+                    Chip("Custom", s.page.name == "Custom") {
+                        if (s.page.name != "Custom") vm.settings = s.copy(page = PageSize("Custom", s.page.wMm, s.page.hMm))
+                    }
+                }
+                if (s.page.name == "Custom") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumField("Width mm", s.page.wMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(wMm = it)) }
+                        NumField("Height mm", s.page.hMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(hMm = it)) }
+                    }
+                } else {
+                    Text("${fmt(s.page.wMm)} × ${fmt(s.page.hMm)} mm", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Done") } },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsDialog(vm: AppViewModel, onClose: () -> Unit) {
+    val s = vm.settings
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(
+                Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Settings", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    Button(onClick = onClose, shape = RoundedCornerShape(10.dp)) { Text("Done") }
+                }
+
+                Section("Page orientation")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Chip("Auto", s.autoOrientation) { vm.settings = s.copy(autoOrientation = true) }
+                    Chip("Portrait", !s.autoOrientation && !s.landscape) { vm.settings = s.copy(autoOrientation = false, landscape = false) }
+                    Chip("Landscape", !s.autoOrientation && s.landscape) { vm.settings = s.copy(autoOrientation = false, landscape = true) }
+                }
+                Text("Auto tries both and keeps the one that needs fewer pages.", fontSize = 12.sp, color = subtle)
+
+                Section("Layout")
+                ToggleRow("Auto-rotate images to fit", s.autoRotate) { vm.settings = s.copy(autoRotate = it) }
+                ToggleRow("Reorder for tighter fit (Tight pack)", s.reorder) { vm.settings = s.copy(reorder = it) }
+                ToggleRow("Tiny page numbers on the PDF", s.pageNumbers) { vm.settings = s.copy(pageNumbers = it) }
+                if (s.pageNumbers && s.marginMm < PageNumber.MIN_MARGIN_MM)
+                    Text("Page numbers are skipped while the margin is under ${PageNumber.MIN_MARGIN_MM.roundToInt()} mm.", fontSize = 12.sp, color = subtle)
+
+                Section("PDF quality")
+                Text("Plain JPEGs are embedded untouched. The resolution cap applies only when an image exceeds it.", fontSize = 12.sp, color = subtle)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for ((label, dpi) in listOf("Original" to 0, "150 dpi" to 150, "300 dpi" to 300, "600 dpi" to 600))
+                        Chip(label, vm.exportOpts.dpiCap == dpi) { vm.exportOpts = vm.exportOpts.copy(dpiCap = dpi) }
+                }
+                Text("When re-encoding is needed:", fontSize = 12.sp, color = subtle)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (r in Reencode.values()) Chip(r.label, vm.exportOpts.reencode == r) { vm.exportOpts = vm.exportOpts.copy(reencode = r) }
+                }
+            }
         }
     }
 }
@@ -314,11 +406,12 @@ fun PrintFitApp(vm: AppViewModel) {
 // ------------------------------------------------------------------ preview
 
 @Composable
-private fun Preview(vm: AppViewModel, placements: List<Placement>, pageIdx: Int, s: LayoutSettings) {
+private fun Preview(vm: AppViewModel, placements: List<Placement>, pageIdx: Int, pages: Int, s: LayoutSettings) {
     val cs = MaterialTheme.colorScheme
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
+    val numPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF808080.toInt(); textAlign = Paint.Align.CENTER } }
     val items = vm.items
-    Box(Modifier.fillMaxWidth().background(cs.surfaceVariant, RoundedCornerShape(12.dp)).padding(12.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxWidth().background(cs.surfaceVariant, RoundedCornerShape(12.dp)).padding(8.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxWidth().aspectRatio(s.pageW / s.pageH).border(1.dp, cs.outline)) {
             val k = size.width / s.pageW
             drawRect(Color.White)
@@ -342,6 +435,10 @@ private fun Preview(vm: AppViewModel, placements: List<Placement>, pageIdx: Int,
                     c.rotate(pl.packRot.toFloat())
                     c.drawBitmap(bmp, src, RectF(-bw / 2, -bh / 2, bw / 2, bh / 2), paint)
                     c.restore()
+                }
+                if (s.showPageNumbers) {
+                    numPaint.textSize = PageNumber.SIZE_PT * 25.4f / 72f * k
+                    c.drawText("${pageIdx + 1} / $pages", size.width / 2f, (s.pageH - PageNumber.BASELINE_FROM_BOTTOM_MM) * k, numPaint)
                 }
             }
         }
@@ -372,7 +469,12 @@ private fun ItemEditor(vm: AppViewModel, item: Item, shelfMode: Boolean, onClose
                     Button(onClick = onClose, shape = RoundedCornerShape(10.dp)) { Text("Done") }
                 }
 
-                CropCanvas(bmp, item.crop, aspect, ar) { vm.setCrop(item.id, it) }
+                // Canvas is capped to ~40% of the screen height so the tools below stay in view.
+                val maxH = (LocalConfiguration.current.screenHeightDp * 0.40f).dp
+                BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val w = minOf(maxWidth, maxH * ar)
+                    CropCanvas(Modifier.width(w), bmp, item.crop, aspect, ar) { vm.setCrop(item.id, it) }
+                }
 
                 Text("Crop shape", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -444,13 +546,12 @@ private fun fitAspect(a: Float, ar: Float): Crop {
 
 private const val MIN_CROP = 0.05f
 
-private fun hitTest(c: Crop, x: Float, y: Float): Int {
-    val tol = 0.09f
+private fun hitTest(c: Crop, x: Float, y: Float, tolX: Float, tolY: Float): Int {
     val corners = listOf(1 to Offset(c.l, c.t), 2 to Offset(c.r, c.t), 3 to Offset(c.l, c.b), 4 to Offset(c.r, c.b))
     var best = 0
-    var bestD = tol
+    var bestD = 1f
     for ((m, p) in corners) {
-        val d = max(abs(p.x - x), abs(p.y - y))
+        val d = max(abs(p.x - x) / tolX, abs(p.y - y) / tolY)
         if (d < bestD) { bestD = d; best = m }
     }
     if (best != 0) return best
@@ -486,17 +587,20 @@ private fun dragCrop(c: Crop, mode: Int, dx: Float, dy: Float, aspect: Float?, a
 }
 
 @Composable
-private fun CropCanvas(bmp: Bitmap, crop: Crop, aspect: Float?, ar: Float, onCrop: (Crop) -> Unit) {
+private fun CropCanvas(modifier: Modifier, bmp: Bitmap, crop: Crop, aspect: Float?, ar: Float, onCrop: (Crop) -> Unit) {
     val cropNow by rememberUpdatedState(crop)
     val aspectNow by rememberUpdatedState(aspect)
     val onCropNow by rememberUpdatedState(onCrop)
     val image = remember(bmp) { bmp.asImageBitmap() }
     Canvas(
-        Modifier.fillMaxWidth().aspectRatio(ar).clip(RoundedCornerShape(6.dp))
+        modifier.aspectRatio(ar).clip(RoundedCornerShape(6.dp))
             .pointerInput(Unit) {
                 var mode = 0
                 detectDragGestures(
-                    onDragStart = { p -> mode = hitTest(cropNow, p.x / size.width, p.y / size.height) },
+                    onDragStart = { p ->
+                        val tol = 32.dp.toPx() // generous touch area around each handle
+                        mode = hitTest(cropNow, p.x / size.width, p.y / size.height, tol / size.width, tol / size.height)
+                    },
                     onDrag = { change, d ->
                         change.consume()
                         onCropNow(dragCrop(cropNow, mode, d.x / size.width, d.y / size.height, aspectNow, ar))
@@ -514,7 +618,7 @@ private fun CropCanvas(bmp: Bitmap, crop: Crop, aspect: Float?, ar: Float, onCro
         drawRect(shade, Offset(0f, t), Size(l, b - t))
         drawRect(shade, Offset(r, t), Size(size.width - r, b - t))
         drawRect(Color.White, Offset(l, t), Size(r - l, b - t), style = Stroke(2.dp.toPx()))
-        val hs = 7.dp.toPx()
+        val hs = 11.dp.toPx()
         for (p in listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)))
             drawRect(Color.White, Offset(p.x - hs, p.y - hs), Size(hs * 2, hs * 2))
     }
@@ -541,14 +645,21 @@ private fun ToggleRow(label: String, value: Boolean, onChange: (Boolean) -> Unit
 }
 
 @Composable
-private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, unit: String, steps: Int = 0, onChange: (Float) -> Unit) {
-    Column {
-        Row {
-            Text(label, Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value.roundToInt().toString() + if (unit.isEmpty()) "" else " $unit", fontSize = 13.sp)
-        }
-        Slider(value, { onChange(if (steps > 0) it else Math.round(it).toFloat()) }, valueRange = range, steps = steps)
+private fun Stepper(label: String, value: Float, lo: Float, hi: Float, step: Float, unit: String, onChange: (Float) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), fontSize = 14.sp)
+        StepButton("−", enabled = value > lo) { onChange((value - step).coerceAtLeast(lo)) }
+        Text("${value.roundToInt()}$unit", Modifier.width(70.dp), textAlign = TextAlign.Center, fontSize = 14.sp)
+        StepButton("+", enabled = value < hi) { onChange((value + step).coerceAtMost(hi)) }
     }
+}
+
+@Composable
+private fun StepButton(t: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp),
+        contentPadding = PaddingValues(0.dp), shape = RoundedCornerShape(10.dp),
+    ) { Text(t, fontSize = 18.sp) }
 }
 
 @Composable

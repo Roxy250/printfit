@@ -10,6 +10,7 @@ import android.graphics.Rect
 import android.net.Uri
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
+import app.printfit.layout.PageNumber
 import app.printfit.layout.Placement
 import java.io.BufferedOutputStream
 import java.io.OutputStream
@@ -78,7 +79,8 @@ object Exporter {
                 draws.add(PdfWriter.Draw(imgId, ops))
                 onProgress(++done, placements.size)
             }
-            pdf.page(pwPt, phPt, draws)
+            val label = if (settings.showPageNumbers) "${p + 1} / $pages" else null
+            pdf.page(pwPt, phPt, draws, label, PageNumber.SIZE_PT, PageNumber.BASELINE_FROM_BOTTOM_MM * PdfWriter.MM_TO_PT)
         }
         pdf.finish()
     }

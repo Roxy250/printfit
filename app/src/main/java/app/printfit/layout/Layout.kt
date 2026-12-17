@@ -23,6 +23,13 @@ data class PageSize(val name: String, val wMm: Float, val hMm: Float) {
 
 enum class Mode { GRID, SHELF }
 
+/** Where the tiny page number goes (shared by the app preview and the PDF). */
+object PageNumber {
+    const val SIZE_PT = 6f
+    const val BASELINE_FROM_BOTTOM_MM = 3.5f
+    const val MIN_MARGIN_MM = 5f
+}
+
 data class LayoutSettings(
     val page: PageSize = PageSize.presets[0],
     val landscape: Boolean = false,
@@ -35,7 +42,13 @@ data class LayoutSettings(
     val shelfSizeMm: Float = 80f,
     val autoRotate: Boolean = true,
     val reorder: Boolean = true,
+    /** true = try portrait and landscape and keep the one that needs fewer pages (see Layouter.resolve). */
+    val autoOrientation: Boolean = true,
+    val pageNumbers: Boolean = true,
 ) {
+    /** Tiny page numbers need a bottom margin to sit in; skipped for near-zero margins. */
+    val showPageNumbers: Boolean get() = pageNumbers && marginMm >= PageNumber.MIN_MARGIN_MM
+
     val pageW: Float get() = if (landscape) page.hMm else page.wMm
     val pageH: Float get() = if (landscape) page.wMm else page.hMm
 }
@@ -139,6 +152,26 @@ object Layouter {
             out[it.index] = Placement(it.index, shelf.page, s.marginMm + x, s.marginMm + shelf.y, it.w, it.h, it.rot)
         }
         return out.map { it!! }
+    }
+
+    /**
+     * Resolves automatic orientation: lays the images out on a portrait and a landscape page and keeps
+     * the one with fewer pages (ties: higher fill, then portrait). Returns settings with a fixed orientation.
+     */
+    fun resolve(dims: List<Dim>, s: LayoutSettings): LayoutSettings {
+        if (!s.autoOrientation || dims.isEmpty()) return s
+        val portrait = s.copy(landscape = false)
+        val landscape = s.copy(landscape = true)
+        val pp = layout(dims, portrait)
+        val pl = layout(dims, landscape)
+        val pc = pageCount(pp)
+        val lc = pageCount(pl)
+        return when {
+            lc < pc -> landscape
+            lc > pc -> portrait
+            fill(pl, landscape) > fill(pp, portrait) + 0.001f -> landscape
+            else -> portrait
+        }
     }
 
     fun pageCount(p: List<Placement>): Int = if (p.isEmpty()) 0 else p.maxOf { it.page } + 1

@@ -36,7 +36,7 @@ different key cannot update the installed one.
 - Import JPG / PNG / WebP / scans / phone photos, duplicate-file warning
 - Crop (free and aspect-locked), flip, rotate, per-image print size in mm / in
 - Paper presets (A3, A4, A5, B4, B5, Letter, Legal, Indian Legal, Foolscap, custom), margins, gap, borderless-safe
-- Tight (shelf) packing or grid, auto-rotate
+- Tight (shelf) packing or grid, auto-rotate, automatic page orientation, tiny page numbers on the PDF
 - True 1:1 PDF; plain JPEGs embedded untouched; optional 150 / 300 / 600 dpi cap
 
 Coming next: brightness / contrast, B&W, scan cleanup / deskew, manual drag, poster mode.
