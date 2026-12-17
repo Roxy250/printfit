@@ -106,6 +106,21 @@ fun PrintFitApp(vm: AppViewModel) {
         if (uri != null) vm.export(uri)
     }
 
+    val dupIds = remember(items) {
+        val seen = HashSet<String>()
+        items.filter { it.hash.isNotEmpty() && !seen.add(it.hash) }.map { it.id }.toSet()
+    }
+    if (vm.pendingDups.isNotEmpty()) {
+        val n = vm.pendingDups.size
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { vm.resolveDups(false) },
+            title = { Text("Duplicate images") },
+            text = { Text(if (n == 1) "1 image is identical to one already added." else "$n images are identical to ones already added.") },
+            confirmButton = { TextButton(onClick = { vm.resolveDups(true) }) { Text("Add anyway") } },
+            dismissButton = { TextButton(onClick = { vm.resolveDups(false) }) { Text("Skip") } },
+        )
+    }
+
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -164,6 +179,7 @@ fun PrintFitApp(vm: AppViewModel) {
                                 Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentScale = ContentScale.Fit,
                             )
+                            if (it.id in dupIds) Text("duplicate", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row {
                                 TextButton(onClick = { vm.rotate(it.id) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp), modifier = Modifier.height(32.dp)) { Text("⟳") }
                                 TextButton(onClick = { vm.remove(it.id) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp), modifier = Modifier.height(32.dp)) { Text("✕") }

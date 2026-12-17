@@ -28,6 +28,8 @@ data class Item(
     val exifRot: Int,
     val thumb: Bitmap,
     val userRot: Int = 0,
+    /** SHA-256 of the file bytes; identical files share a hash even if renamed. */
+    val hash: String = "",
 ) {
     val totalRot: Int get() = (exifRot + userRot) % 360
     val dim: Dim get() = if (totalRot % 180 == 0) Dim(rawW.toFloat(), rawH.toFloat()) else Dim(rawH.toFloat(), rawW.toFloat())
@@ -44,16 +46,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var nextId = 1L
 
+    /** Duplicates found during the last import, waiting for the user's Skip / Add anyway choice. */
+    var pendingDups by mutableStateOf(listOf<Item>())
+        private set
+
     fun addUris(uris: List<Uri>) {
         viewModelScope.launch(Dispatchers.Default) {
             var failed = 0
+            val seen = items.map { it.hash }.toHashSet()
+            val dups = ArrayList<Item>()
             for (u in uris) {
                 val it = load(u)
-                if (it == null) failed++ else withContext(Dispatchers.Main) { items = items + it }
+                when {
+                    it == null -> failed++
+                    it.hash.isNotEmpty() && !seen.add(it.hash) -> dups.add(it)
+                    else -> withContext(Dispatchers.Main) { items = items + it }
+                }
             }
+            if (dups.isNotEmpty()) withContext(Dispatchers.Main) { pendingDups = pendingDups + dups }
             if (failed > 0) message = "$failed file(s) could not be read"
         }
     }
+
+    fun resolveDups(addAnyway: Boolean) {
+        if (addAnyway) items = items + pendingDups
+        pendingDups = emptyList()
+    }
+
+    private fun sha256(uri: Uri): String = try {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        getApplication<Application>().contentResolver.openInputStream(uri)?.use { s ->
+            val buf = ByteArray(64 * 1024)
+            while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) { "" }
 
     private fun load(uri: Uri): Item? = try {
         val cr = getApplication<Application>().contentResolver
@@ -73,7 +100,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             while (maxOf(b.outWidth, b.outHeight) / (sample * 2) >= 360) sample *= 2
             val o = BitmapFactory.Options().apply { inSampleSize = sample }
             val thumb = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
-            if (thumb == null) null else Item(nextId++, uri, b.outWidth, b.outHeight, rot, thumb)
+            if (thumb == null) null else Item(nextId++, uri, b.outWidth, b.outHeight, rot, thumb, hash = sha256(uri))
         }
     } catch (e: Exception) {
         null
