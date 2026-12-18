@@ -330,14 +330,16 @@ fun PrintFitApp(vm: AppViewModel) {
                 }
 
                 1 -> {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Chip("Tight pack", s.mode == Mode.SHELF) { vm.settings = s.copy(mode = Mode.SHELF) }
-                        Chip("Grid", s.mode == Mode.GRID) { vm.settings = s.copy(mode = Mode.GRID) }
-                        Chip("Borderless-safe", s.marginMm <= 2f && s.gapMm <= 1f) { vm.settings = s.copy(marginMm = 2f, gapMm = 1f) }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Chip("Portrait", !s.landscape) { vm.settings = s.copy(landscape = false, autoOrientation = false) }
-                        Chip("Landscape", s.landscape) { vm.settings = s.copy(landscape = true, autoOrientation = false) }
+                    // Two toggle buttons; each shows the current choice and a tap switches to the other one.
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { vm.settings = s.copy(mode = if (s.mode == Mode.SHELF) Mode.GRID else Mode.SHELF) },
+                            shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 16.dp),
+                        ) { Text(if (s.mode == Mode.SHELF) "Tight pack ⇄" else "Grid ⇄") }
+                        OutlinedButton(
+                            onClick = { vm.settings = s.copy(landscape = !s.landscape, autoOrientation = false) },
+                            shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 16.dp),
+                        ) { Text(if (s.landscape) "Landscape ⇄" else "Portrait ⇄") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (s.mode == Mode.SHELF) {
@@ -349,7 +351,7 @@ fun PrintFitApp(vm: AppViewModel) {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CStep("Margin", s.marginMm, 0f, 30f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(marginMm = it) }
+                        CStep("Margin", s.marginMm, PageNumber.MIN_MARGIN_MM, 30f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(marginMm = it) }
                         if (s.mode == Mode.GRID) CStep("Gap", s.gapMm, 0f, 20f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
                         else Spacer(Modifier.weight(1f))
                     }
@@ -413,8 +415,6 @@ private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
             ToggleRow("Auto-rotate images to fit", s.autoRotate) { vm.settings = s.copy(autoRotate = it) }
             ToggleRow("Reorder for tighter fit (Tight pack)", s.reorder) { vm.settings = s.copy(reorder = it) }
             ToggleRow("Tiny page numbers on the PDF", s.pageNumbers) { vm.settings = s.copy(pageNumbers = it) }
-            if (s.pageNumbers && s.marginMm < PageNumber.MIN_MARGIN_MM)
-                Text("Page numbers are skipped while the margin is under ${PageNumber.MIN_MARGIN_MM.roundToInt()} mm.", fontSize = 12.sp, color = subtle)
             ToggleRow("Suggest landscape when it saves pages", vm.askLandscape) { vm.changeAskLandscape(it) }
 
             Text("PDF resolution cap (plain JPEGs stay untouched)", fontSize = 13.sp, color = subtle, modifier = Modifier.padding(top = 6.dp))
@@ -505,10 +505,12 @@ private fun ItemEditor(vm: AppViewModel, item: Item, shelfMode: Boolean, onClose
                     Button(onClick = onClose, shape = RoundedCornerShape(10.dp)) { Text("Done") }
                 }
 
-                // Zero-scroll budget: canvas takes at most 40% of the screen, less on short screens, so every tool stays in view.
+                // Canvas takes up to 48% of the screen height (less on short screens) so the tools stay in view.
                 val screenH = LocalConfiguration.current.screenHeightDp
-                val maxH = minOf(screenH * 0.40f, screenH - 430f).coerceAtLeast(140f).dp
-                BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val maxH = minOf(screenH * 0.48f, screenH - 410f).coerceAtLeast(150f).dp
+                // 24 dp extra inset on each side (40 dp from the screen edge in total) keeps the crop handles out of the
+                // edge zone where gesture navigation turns a swipe into "Back".
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                     val w = minOf(maxWidth, maxH * ar)
                     CropCanvas(Modifier.width(w), bmp, item.crop, aspect, ar) { vm.setCrop(item.id, it) }
                 }

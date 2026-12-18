@@ -74,5 +74,9 @@ class LayoutTest {
         assertEquals(false, Layouter.resolve(dims, d).landscape)
     }
 
+    @Test fun defaultMarginIsFiveMm() {
+        assertEquals(5f, LayoutSettings().marginMm, 0.001f)
+    }
+
     @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }
 }

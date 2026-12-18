@@ -33,7 +33,7 @@ object PageNumber {
 data class LayoutSettings(
     val page: PageSize = PageSize.presets[0],
     val landscape: Boolean = false,
-    val marginMm: Float = 10f,
+    val marginMm: Float = PageNumber.MIN_MARGIN_MM,
     val gapMm: Float = 3f,
     val mode: Mode = Mode.SHELF,
     val cols: Int = 2,
