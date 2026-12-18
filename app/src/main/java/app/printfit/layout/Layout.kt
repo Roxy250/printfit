@@ -42,8 +42,8 @@ data class LayoutSettings(
     val shelfSizeMm: Float = 80f,
     val autoRotate: Boolean = true,
     val reorder: Boolean = true,
-    /** true = try portrait and landscape and keep the one that needs fewer pages (see Layouter.resolve). */
-    val autoOrientation: Boolean = true,
+    /** Portrait is the default. true = lay out both orientations and keep the one with fewer pages (not exposed in the UI). */
+    val autoOrientation: Boolean = false,
     val pageNumbers: Boolean = true,
 ) {
     /** Tiny page numbers need a bottom margin to sit in; skipped for near-zero margins. */

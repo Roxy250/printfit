@@ -50,7 +50,7 @@ class LayoutTest {
     @Test fun resolvePicksFewerPages() {
         // Wide strips at full page width: landscape pages hold more of them per page than portrait.
         val wide = List(6) { Dim(280f, 40f) }
-        val s = LayoutSettings(shelfSizeMm = 280f, marginMm = 5f, gapMm = 2f)
+        val s = LayoutSettings(shelfSizeMm = 280f, marginMm = 5f, gapMm = 2f, autoOrientation = true)
         val r = Layouter.resolve(wide, s)
         val pages = Layouter.pageCount(Layouter.layout(wide, r))
         assertTrue(pages <= Layouter.pageCount(Layouter.layout(wide, s.copy(landscape = false))))
@@ -65,6 +65,13 @@ class LayoutTest {
         assertTrue(!SizeEstimate.estimate(listOf(png), pl, ExportOptions()).exact)
         // A DPI cap below the image's effective dpi forces a re-encode, so the JPEG is no longer exact.
         assertTrue(!SizeEstimate.estimate(listOf(jpeg), pl, ExportOptions(dpiCap = 150)).exact)
+    }
+
+    @Test fun portraitIsTheDefault() {
+        val d = LayoutSettings()
+        assertEquals(false, d.landscape)
+        assertEquals(false, d.autoOrientation)
+        assertEquals(false, Layouter.resolve(dims, d).landscape)
     }
 
     @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }

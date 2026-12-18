@@ -90,6 +90,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var nextId = 1L
 
+    private val prefs = app.getSharedPreferences("printfit", android.content.Context.MODE_PRIVATE)
+
+    /** Whether to suggest landscape when it needs fewer pages ("Don't ask again" turns this off for good). */
+    var askLandscape by mutableStateOf(prefs.getBoolean("askLandscape", true))
+        private set
+
+    fun changeAskLandscape(on: Boolean) {
+        askLandscape = on
+        prefs.edit().putBoolean("askLandscape", on).apply()
+    }
+
+    /** True while files are being read, so the UI waits for the whole batch before suggesting anything. */
+    var importing by mutableStateOf(false)
+        private set
+
     // ---------------------------------------------------------------- import
 
     /** Duplicates found during the last import, waiting for the user's Skip / Add anyway choice. */
@@ -97,6 +112,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun addUris(uris: List<Uri>) {
+        importing = true
         viewModelScope.launch(Dispatchers.Default) {
             var failed = 0
             val seen = items.map { it.hash }.toHashSet()
@@ -111,6 +127,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (dups.isNotEmpty()) withContext(Dispatchers.Main) { pendingDups = pendingDups + dups }
             if (failed > 0) message = "$failed file(s) could not be read"
+            withContext(Dispatchers.Main) { importing = false }
         }
     }
 
