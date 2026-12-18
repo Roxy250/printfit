@@ -39,6 +39,17 @@ class ExportItem(
 )
 
 object Exporter {
+    /** Pixels per inch of the raw image width once placed (accounts for crop and rotation). */
+    fun effectiveDpi(rawW: Int, totalRot: Int, cl: Float, ct: Float, cr: Float, cb: Float, pl: Placement): Float {
+        val pre = pl.packRot % 180 != 0
+        val bw = if (pre) pl.h else pl.w // box before the pack rotation (mm)
+        val bh = if (pre) pl.w else pl.h
+        val fw = bw / (cr - cl) // whole (uncropped) picture in mm
+        val fh = bh / (cb - ct)
+        val across = if (totalRot % 180 == 0) fw else fh // mm covered by the raw image width
+        return rawW / (across / 25.4f)
+    }
+
     /**
      * Writes a PDF with each page at true physical size (1 PDF pt = 1/72 in, MediaBox = paper size).
      * Plain JPEGs are embedded byte-for-byte (DCTDecode) unless the DPI cap forces a downsample.
@@ -62,14 +73,7 @@ object Exporter {
             val draws = ArrayList<PdfWriter.Draw>()
             for (pl in byPage[p].orEmpty()) {
                 val it = items[pl.index]
-                // Box before the pack rotation, and the size of the whole (uncropped) picture in mm.
-                val pre = pl.packRot % 180 != 0
-                val bw = if (pre) pl.h else pl.w
-                val bh = if (pre) pl.w else pl.h
-                val fw = bw / (it.cr - it.cl)
-                val fh = bh / (it.cb - it.ct)
-                val across = if (it.totalRot % 180 == 0) fw else fh // mm covered by the raw image width
-                val effDpi = it.rawW / (across / 25.4f)
+                val effDpi = effectiveDpi(it.rawW, it.totalRot, it.cl, it.ct, it.cr, it.cb, pl)
                 val imgId = embed(cr, pdf, it, effDpi, opts)
                 val w = pl.w * PdfWriter.MM_TO_PT
                 val h = pl.h * PdfWriter.MM_TO_PT

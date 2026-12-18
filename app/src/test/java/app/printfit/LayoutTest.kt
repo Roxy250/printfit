@@ -4,7 +4,11 @@ import app.printfit.layout.Dim
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.layout.Mode
+import app.printfit.pdf.Est
+import app.printfit.pdf.ExportOptions
 import app.printfit.pdf.JpegInfo
+import app.printfit.pdf.SizeEstimate
+import app.printfit.layout.Placement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -50,6 +54,17 @@ class LayoutTest {
         val r = Layouter.resolve(wide, s)
         val pages = Layouter.pageCount(Layouter.layout(wide, r))
         assertTrue(pages <= Layouter.pageCount(Layouter.layout(wide, s.copy(landscape = false))))
+    }
+
+    @Test fun sizeIsExactForUntouchedJpegAndEstimatedOtherwise() {
+        val pl = listOf(Placement(0, 0, 10f, 10f, 100f, 75f, 0))
+        val jpeg = Est(2000, 1500, 0, 0f, 0f, 1f, 1f, true, 1_000_000L)
+        val png = Est(2000, 1500, 0, 0f, 0f, 1f, 1f, false, 5_000_000L)
+        val a = SizeEstimate.estimate(listOf(jpeg), pl, ExportOptions())
+        assertTrue(a.exact && a.bytes >= 1_000_000L)
+        assertTrue(!SizeEstimate.estimate(listOf(png), pl, ExportOptions()).exact)
+        // A DPI cap below the image's effective dpi forces a re-encode, so the JPEG is no longer exact.
+        assertTrue(!SizeEstimate.estimate(listOf(jpeg), pl, ExportOptions(dpiCap = 150)).exact)
     }
 
     @Test fun rejectsNonJpeg() { assertNull(JpegInfo.parse(byteArrayOf(1, 2, 3, 4, 5))) }

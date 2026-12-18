@@ -22,7 +22,9 @@ import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.pdf.ExportItem
 import app.printfit.pdf.ExportOptions
+import app.printfit.pdf.Est
 import app.printfit.pdf.Exporter
+import app.printfit.pdf.SizeEstimate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,10 +59,15 @@ data class Item(
     val crop: Crop = Crop(),
     /** Per-image print size (longest side, mm) used by tight pack; null = use the global size. */
     val sizeMm: Float? = null,
+    /** File size in bytes and whether it is a JPEG (used for the PDF size estimate). */
+    val bytes: Long = 0L,
+    val jpeg: Boolean = false,
 ) {
     val totalRot: Int get() = (exifRot + userRot) % 360
     private val rotW: Float get() = if (totalRot % 180 == 0) rawW.toFloat() else rawH.toFloat()
     private val rotH: Float get() = if (totalRot % 180 == 0) rawH.toFloat() else rawW.toFloat()
+
+    fun toEst() = Est(rawW, rawH, totalRot, crop.l, crop.t, crop.r, crop.b, jpeg, bytes)
 
     /** Size the layout engine sees: rotated picture, then cropped. */
     val dim: Dim get() = Dim(rotW * crop.w, rotH * crop.h, sizeMm)
@@ -112,14 +119,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pendingDups = emptyList()
     }
 
-    private fun sha256(uri: Uri): String = try {
+    private class FileInfo(val hash: String, val bytes: Long, val jpeg: Boolean)
+
+    /** One pass over the file: SHA-256, byte count, and a JPEG magic-number check. */
+    private fun fileInfo(uri: Uri): FileInfo = try {
         val md = java.security.MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        var jpeg = false
         getApplication<Application>().contentResolver.openInputStream(uri)?.use { s ->
             val buf = ByteArray(64 * 1024)
-            while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+            while (true) {
+                val n = s.read(buf)
+                if (n < 0) break
+                if (total == 0L && n >= 3) jpeg = buf[0] == 0xFF.toByte() && buf[1] == 0xD8.toByte() && buf[2] == 0xFF.toByte()
+                md.update(buf, 0, n)
+                total += n
+            }
         }
-        md.digest().joinToString("") { "%02x".format(it) }
-    } catch (e: Exception) { "" }
+        FileInfo(md.digest().joinToString("") { "%02x".format(it) }, total, jpeg)
+    } catch (e: Exception) { FileInfo("", 0L, false) }
+
+    private fun sizeOf(uri: Uri): Long = try {
+        getApplication<Application>().contentResolver
+            .query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getLong(0) else 0L } ?: 0L
+    } catch (e: Exception) { 0L }
 
     private fun load(uri: Uri): Item? = try {
         val cr = getApplication<Application>().contentResolver
@@ -139,7 +163,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             while (maxOf(b.outWidth, b.outHeight) / (sample * 2) >= 480) sample *= 2
             val o = BitmapFactory.Options().apply { inSampleSize = sample }
             val thumb = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
-            if (thumb == null) null else Item(nextId++, uri, b.outWidth, b.outHeight, rot, thumb, hash = sha256(uri))
+            if (thumb == null) null else {
+                val fi = fileInfo(uri)
+                Item(nextId++, uri, b.outWidth, b.outHeight, rot, thumb, hash = fi.hash, bytes = fi.bytes, jpeg = fi.jpeg)
+            }
         }
     } catch (e: Exception) {
         null
@@ -226,7 +253,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     uri = FileProvider.getUriForFile(app, app.packageName + ".files", f)
                 }
                 saved = Saved(uri, name, share)
-                message = "Saved to Documents/PrintFit/$name"
+                val size = sizeOf(uri)
+                message = "Saved to Documents/PrintFit/$name" + if (size > 0) " · ${SizeEstimate.format(size)}" else ""
             } catch (e: Throwable) {
                 message = "Export failed: ${e.message}"
             } finally {

@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -95,6 +96,7 @@ import app.printfit.layout.PageNumber
 import app.printfit.layout.PageSize
 import app.printfit.layout.Placement
 import app.printfit.pdf.Reencode
+import app.printfit.pdf.SizeEstimate
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -193,13 +195,17 @@ fun PrintFitApp(vm: AppViewModel) {
     if (showSettings) SettingsDialog(vm) { showSettings = false }
 
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    val est = remember(items, placements, vm.exportOpts) {
+        SizeEstimate.estimate(items.map { it.toEst() }, placements, vm.exportOpts)
+    }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+      Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        // Title stays pinned; only the content below it scrolls.
+        Text("PrintFit", Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp), fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Column(
-            Modifier.statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("PrintFit", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-
             vm.progress?.let { (d, t) ->
                 LinearProgressIndicator(progress = { if (t == 0) 0f else d / t.toFloat() }, modifier = Modifier.fillMaxWidth())
             }
@@ -230,7 +236,7 @@ fun PrintFitApp(vm: AppViewModel) {
                             fontSize = 18.sp, color = if (pageIdx > 0) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
                         )
                         Text(
-                            "Page ${pageIdx + 1} / $pages  ·  ${items.size} images  ·  ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled",
+                            "Page ${pageIdx + 1} / $pages · ${items.size} images · ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled · ${SizeEstimate.format(est)}",
                             Modifier.weight(1f), fontSize = 11.sp, color = subtle, textAlign = TextAlign.Center,
                         )
                         Text(
@@ -264,7 +270,13 @@ fun PrintFitApp(vm: AppViewModel) {
                         ) { Text("Settings") }
                     }
                     if (items.isNotEmpty()) {
-                        Text("Tap an image to crop, flip, rotate or resize it", fontSize = 12.sp, color = subtle)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Tap an image to crop, flip, rotate or resize it", Modifier.weight(1f), fontSize = 12.sp, color = subtle)
+                            TextButton(
+                                onClick = { vm.clear() }, modifier = Modifier.height(32.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("Clear all", fontSize = 13.sp) }
+                        }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(items, key = { it.id }) { item ->
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -283,7 +295,6 @@ fun PrintFitApp(vm: AppViewModel) {
                                 }
                             }
                         }
-                        TextButton(onClick = { vm.clear() }) { Text("Clear all images") }
                     }
                 }
 
@@ -292,6 +303,17 @@ fun PrintFitApp(vm: AppViewModel) {
                         Chip("Tight pack", s.mode == Mode.SHELF) { vm.settings = s.copy(mode = Mode.SHELF) }
                         Chip("Grid", s.mode == Mode.GRID) { vm.settings = s.copy(mode = Mode.GRID) }
                         Chip("Borderless-safe", s.marginMm <= 2f && s.gapMm <= 1f) { vm.settings = s.copy(marginMm = 2f, gapMm = 1f) }
+                        // Tap cycles Auto -> Portrait -> Landscape -> Auto.
+                        Chip(
+                            "${rs.page.name} · ${if (rs.landscape) "Landscape" else "Portrait"}" + if (s.autoOrientation) " (auto)" else "",
+                            s.autoOrientation,
+                        ) {
+                            vm.settings = when {
+                                s.autoOrientation -> s.copy(autoOrientation = false, landscape = false)
+                                !s.landscape -> s.copy(autoOrientation = false, landscape = true)
+                                else -> s.copy(autoOrientation = true)
+                            }
+                        }
                     }
                     if (s.mode == Mode.SHELF) {
                         Stepper("Image size (longest side)", s.shelfSizeMm, 20f, 250f, 5f, " mm") { vm.settings = s.copy(shelfSizeMm = it) }
@@ -301,10 +323,6 @@ fun PrintFitApp(vm: AppViewModel) {
                     }
                     Stepper("Margin", s.marginMm, 0f, 30f, 1f, " mm") { vm.settings = s.copy(marginMm = it) }
                     Stepper("Gap", s.gapMm, 0f, 20f, 1f, " mm") { vm.settings = s.copy(gapMm = it) }
-                    Text(
-                        "${rs.page.name} ${if (rs.landscape) "landscape" else "portrait"}" + if (s.autoOrientation) " (auto)" else "",
-                        fontSize = 11.sp, color = subtle,
-                    )
                 }
 
                 else -> {
@@ -321,8 +339,8 @@ fun PrintFitApp(vm: AppViewModel) {
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
         }
+      }
     }
 }
 
@@ -477,16 +495,20 @@ private fun ItemEditor(vm: AppViewModel, item: Item, shelfMode: Boolean, onClose
                 }
 
                 Text("Crop shape", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Chip("Free", aspect == null) { aspect = null }
-                    for ((label, w, h) in listOf(Triple("1:1", 1f, 1f), Triple("4:3", 4f, 3f), Triple("3:2", 3f, 2f), Triple("16:9", 16f, 9f), Triple("A4", 297f, 210f))) {
-                        // Match the picture's orientation (landscape picture -> landscape crop).
-                        val a = if (ar >= 1f) max(w / h, h / w) else min(w / h, h / w)
-                        Chip(label, aspect != null && abs(aspect!! - a) < 0.001f) {
-                            aspect = a
-                            vm.setCrop(item.id, fitAspect(a, ar))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Sizes scroll sideways if they do not fit; Reset stays pinned at the end of the same row.
+                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("Free", aspect == null) { aspect = null }
+                        for ((label, w, h) in listOf(Triple("1:1", 1f, 1f), Triple("4:3", 4f, 3f), Triple("3:2", 3f, 2f), Triple("16:9", 16f, 9f), Triple("A4", 297f, 210f))) {
+                            // Match the picture's orientation (landscape picture -> landscape crop).
+                            val a = if (ar >= 1f) max(w / h, h / w) else min(w / h, h / w)
+                            Chip(label, aspect != null && abs(aspect!! - a) < 0.001f) {
+                                aspect = a
+                                vm.setCrop(item.id, fitAspect(a, ar))
+                            }
                         }
                     }
+                    Spacer(Modifier.width(6.dp))
                     Chip("Reset", false) { aspect = null; vm.setCrop(item.id, Crop()) }
                 }
 
