@@ -232,10 +232,6 @@ fun PrintFitApp(vm: AppViewModel) {
     val est = remember(items, placements, vm.exportOpts) {
         SizeEstimate.estimate(items.map { it.toEst() }, placements, vm.exportOpts)
     }
-    // Zero-scroll budget: the preview takes at most 45% of the screen, and never so much that the tab content is squeezed.
-    val screenH = LocalConfiguration.current.screenHeightDp
-    val previewMaxH = minOf(screenH * 0.45f, screenH - 400f).coerceAtLeast(150f).dp
-
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
       Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
         // Title row: shows the status message (saved / error) in place of the title while there is one.
@@ -255,9 +251,14 @@ fun PrintFitApp(vm: AppViewModel) {
             LinearProgressIndicator(progress = { if (t == 0) 0f else d / t.toFloat() }, modifier = Modifier.fillMaxWidth().height(3.dp))
         }
 
-        // ---- Preview (fixed-height slot so the controls below never jump) + slim page counter
-        Preview(vm, placements, pageIdx, pages, rs, previewMaxH, empty = items.isEmpty()) { picker.launch(arrayOf("image/*")) }
-        Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Everything below the pinned title scrolls together, as in v0.2.2: big preview first, tabs right under it.
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+        // ---- Preview + slim page counter
+        Preview(vm, placements, pageIdx, pages, rs, empty = items.isEmpty()) { picker.launch(arrayOf("image/*")) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "‹", Modifier.clickable(enabled = pageIdx > 0) { pageIdx-- }.padding(horizontal = 14.dp, vertical = 2.dp),
                 fontSize = 18.sp, color = if (pageIdx > 0) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
@@ -278,9 +279,9 @@ fun PrintFitApp(vm: AppViewModel) {
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(name) })
         }
 
-        // Tab content. Sized to fit without scrolling; the scroll state is only a safety net for very small screens.
+        // Tab content
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 10.dp, bottom = 6.dp),
+            Modifier.padding(top = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when (tab) {
@@ -369,6 +370,7 @@ fun PrintFitApp(vm: AppViewModel) {
                 }
             }
         }
+        } // end of scrolling column
       }
     }
 }
@@ -433,54 +435,48 @@ private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
 @Composable
 private fun Preview(
     vm: AppViewModel, placements: List<Placement>, pageIdx: Int, pages: Int, s: LayoutSettings,
-    maxH: Dp, empty: Boolean, onEmptyClick: () -> Unit,
+    empty: Boolean, onEmptyClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
     val numPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF808080.toInt(); textAlign = Paint.Align.CENTER } }
     val items = vm.items
-    // The slot keeps a fixed height, so switching portrait/landscape never moves the controls below.
-    BoxWithConstraints(Modifier.fillMaxWidth().height(maxH), contentAlignment = Alignment.Center) {
-        val aspect = s.pageW / s.pageH
-        val pad = 6.dp
-        val w = minOf(maxWidth - pad * 2, (maxH - pad * 2) * aspect)
-        Box(
-            Modifier.background(cs.surfaceVariant, RoundedCornerShape(10.dp)).padding(pad)
-                .then(if (empty) Modifier.clickable { onEmptyClick() } else Modifier),
-            contentAlignment = Alignment.Center,
-        ) {
-            Canvas(Modifier.width(w).aspectRatio(aspect).border(1.dp, cs.outline)) {
-                val k = size.width / s.pageW
-                drawRect(Color.White)
-                drawIntoCanvas { cv ->
-                    val c = cv.nativeCanvas
-                    for (pl in placements) {
-                        if (pl.page != pageIdx) continue
-                        val item = items.getOrNull(pl.index) ?: continue
-                        val bmp = vm.display(item)
-                        val cr = item.crop
-                        val src = Rect(
-                            (cr.l * bmp.width).roundToInt(), (cr.t * bmp.height).roundToInt(),
-                            (cr.r * bmp.width).roundToInt(), (cr.b * bmp.height).roundToInt(),
-                        )
-                        // Box before the pack rotation.
-                        val pre = pl.packRot % 180 != 0
-                        val bw = (if (pre) pl.h else pl.w) * k
-                        val bh = (if (pre) pl.w else pl.h) * k
-                        c.save()
-                        c.translate((pl.x + pl.w / 2) * k, (pl.y + pl.h / 2) * k)
-                        c.rotate(pl.packRot.toFloat())
-                        c.drawBitmap(bmp, src, RectF(-bw / 2, -bh / 2, bw / 2, bh / 2), paint)
-                        c.restore()
-                    }
-                    if (s.showPageNumbers && !empty) {
-                        numPaint.textSize = PageNumber.SIZE_PT * 25.4f / 72f * k
-                        c.drawText("${pageIdx + 1} / $pages", size.width / 2f, (s.pageH - PageNumber.BASELINE_FROM_BOTTOM_MM) * k, numPaint)
-                    }
+    Box(
+        Modifier.fillMaxWidth().background(cs.surfaceVariant, RoundedCornerShape(12.dp)).padding(8.dp)
+            .then(if (empty) Modifier.clickable { onEmptyClick() } else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.fillMaxWidth().aspectRatio(s.pageW / s.pageH).border(1.dp, cs.outline)) {
+            val k = size.width / s.pageW
+            drawRect(Color.White)
+            drawIntoCanvas { cv ->
+                val c = cv.nativeCanvas
+                for (pl in placements) {
+                    if (pl.page != pageIdx) continue
+                    val item = items.getOrNull(pl.index) ?: continue
+                    val bmp = vm.display(item)
+                    val cr = item.crop
+                    val src = Rect(
+                        (cr.l * bmp.width).roundToInt(), (cr.t * bmp.height).roundToInt(),
+                        (cr.r * bmp.width).roundToInt(), (cr.b * bmp.height).roundToInt(),
+                    )
+                    // Box before the pack rotation.
+                    val pre = pl.packRot % 180 != 0
+                    val bw = (if (pre) pl.h else pl.w) * k
+                    val bh = (if (pre) pl.w else pl.h) * k
+                    c.save()
+                    c.translate((pl.x + pl.w / 2) * k, (pl.y + pl.h / 2) * k)
+                    c.rotate(pl.packRot.toFloat())
+                    c.drawBitmap(bmp, src, RectF(-bw / 2, -bh / 2, bw / 2, bh / 2), paint)
+                    c.restore()
+                }
+                if (s.showPageNumbers && !empty) {
+                    numPaint.textSize = PageNumber.SIZE_PT * 25.4f / 72f * k
+                    c.drawText("${pageIdx + 1} / $pages", size.width / 2f, (s.pageH - PageNumber.BASELINE_FROM_BOTTOM_MM) * k, numPaint)
                 }
             }
-            if (empty) Text("Tap to add images", color = Color.Gray)
         }
+        if (empty) Text("Tap to add images", color = Color.Gray)
     }
 }
 
