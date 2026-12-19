@@ -92,6 +92,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("printfit", android.content.Context.MODE_PRIVATE)
 
+    /** Step of the mm steppers (1, 2 or 5), kept between launches. */
+    var stepMm by mutableStateOf(prefs.getFloat("stepMm", 5f))
+        private set
+
+    fun changeStepMm(v: Float) {
+        stepMm = v
+        prefs.edit().putFloat("stepMm", v).apply()
+    }
+
     /** Whether to suggest landscape when it needs fewer pages ("Don't ask again" turns this off for good). */
     var askLandscape by mutableStateOf(prefs.getBoolean("askLandscape", true))
         private set

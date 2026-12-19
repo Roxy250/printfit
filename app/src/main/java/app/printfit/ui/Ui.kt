@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +71,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,7 +86,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -152,7 +159,6 @@ fun PrintFitApp(vm: AppViewModel) {
     var editingId by remember { mutableStateOf<Long?>(null) }
     var pendingShare by remember { mutableStateOf(false) }
     var tab by remember { mutableIntStateOf(0) }
-    var showPaper by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.addUris(it) }
@@ -225,10 +231,13 @@ fun PrintFitApp(vm: AppViewModel) {
     val editing = items.firstOrNull { it.id == editingId }
     if (editingId != null && editing == null) editingId = null
     if (editing != null) ItemEditor(vm, editing, s.mode == Mode.SHELF) { editingId = null }
-    if (showPaper) PaperSheet(vm) { showPaper = false }
     if (showSettings) SettingsSheet(vm) { showSettings = false }
 
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    val version = remember {
+        @Suppress("DEPRECATION")
+        try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
+    }
     val est = remember(items, placements, vm.exportOpts) {
         SizeEstimate.estimate(items.map { it.toEst() }, placements, vm.exportOpts)
     }
@@ -260,16 +269,19 @@ fun PrintFitApp(vm: AppViewModel) {
         Preview(vm, placements, pageIdx, pages, rs, empty = items.isEmpty()) { picker.launch(arrayOf("image/*")) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "‹", Modifier.clickable(enabled = pageIdx > 0) { pageIdx-- }.padding(horizontal = 14.dp, vertical = 2.dp),
+                "‹", Modifier.clickable(enabled = pageIdx > 0) { pageIdx-- }.padding(horizontal = 8.dp, vertical = 2.dp),
                 fontSize = 18.sp, color = if (pageIdx > 0) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
             )
+            val info = if (items.isEmpty()) "No images yet · ${rs.page.name} · v$version"
+            else "Page ${pageIdx + 1}/$pages · ${items.size} images · ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled · " +
+                "${SizeEstimate.format(est)} · ${rs.page.name} · v$version"
+            // One line on any phone: the text shrinks a little (never below 8.5 sp) instead of wrapping.
+            BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                val size = (maxWidth.value / (info.length * 0.52f)).coerceIn(8.5f, 11f)
+                Text(info, fontSize = size.sp, color = subtle, maxLines = 1, softWrap = false, textAlign = TextAlign.Center)
+            }
             Text(
-                if (items.isEmpty()) "No images yet"
-                else "Page ${pageIdx + 1} / $pages · ${items.size} images · ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled · ${SizeEstimate.format(est)}",
-                Modifier.weight(1f), fontSize = 11.sp, color = subtle, textAlign = TextAlign.Center,
-            )
-            Text(
-                "›", Modifier.clickable(enabled = pageIdx < pages - 1) { pageIdx++ }.padding(horizontal = 14.dp, vertical = 2.dp),
+                "›", Modifier.clickable(enabled = pageIdx < pages - 1) { pageIdx++ }.padding(horizontal = 8.dp, vertical = 2.dp),
                 fontSize = 18.sp, color = if (pageIdx < pages - 1) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
             )
         }
@@ -291,10 +303,6 @@ fun PrintFitApp(vm: AppViewModel) {
                             onClick = { picker.launch(arrayOf("image/*")) }, shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp),
                         ) { Text("+ Add images") }
-                        OutlinedButton(
-                            onClick = { showPaper = true }, shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp),
-                        ) { Text(s.page.name + " ▾") }
                         OutlinedButton(
                             onClick = { showSettings = true }, shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp),
@@ -343,16 +351,16 @@ fun PrintFitApp(vm: AppViewModel) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (s.mode == Mode.SHELF) {
-                            CStep("Image size", s.shelfSizeMm, 20f, 250f, 5f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(shelfSizeMm = it) }
-                            CStep("Gap", s.gapMm, 0f, 20f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
+                            CStep("Image size", s.shelfSizeMm, 20f, 250f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(shelfSizeMm = it) }
+                            CStep("Gap", s.gapMm, 0f, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
                         } else {
                             CStep("Columns", s.cols.toFloat(), 1f, 6f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(cols = it.roundToInt()) }
                             CStep("Rows", s.rows.toFloat(), 1f, 8f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(rows = it.roundToInt()) }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CStep("Margin", s.marginMm, PageNumber.MIN_MARGIN_MM, 30f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(marginMm = it) }
-                        if (s.mode == Mode.GRID) CStep("Gap", s.gapMm, 0f, 20f, 1f, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
+                        CStep("Margin", s.marginMm, PageNumber.MIN_MARGIN_MM, 30f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(marginMm = it) }
+                        if (s.mode == Mode.GRID) CStep("Gap", s.gapMm, 0f, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
                         else Spacer(Modifier.weight(1f))
                     }
                 }
@@ -381,13 +389,19 @@ fun PrintFitApp(vm: AppViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun PaperSheet(vm: AppViewModel, onClose: () -> Unit) {
+private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
     val s = vm.settings
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
     ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Paper size", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp).navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Settings", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+
+            Text("Paper size", fontSize = 13.sp, color = subtle)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (p in PageSize.presets) Chip(p.name, s.page.name == p.name) { vm.settings = s.copy(page = p); onClose() }
+                for (p in PageSize.presets) Chip(p.name, s.page.name == p.name) { vm.settings = s.copy(page = p) }
                 Chip("Custom", s.page.name == "Custom") {
                     if (s.page.name != "Custom") vm.settings = s.copy(page = PageSize("Custom", s.page.wMm, s.page.hMm))
                 }
@@ -398,20 +412,14 @@ private fun PaperSheet(vm: AppViewModel, onClose: () -> Unit) {
                     NumField("Height mm", s.page.hMm, 50f, 2000f, Modifier.weight(1f)) { vm.settings = s.copy(page = s.page.copy(hMm = it)) }
                 }
             } else {
-                Text("${fmt(s.page.wMm)} × ${fmt(s.page.hMm)} mm", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${fmt(s.page.wMm)} × ${fmt(s.page.hMm)} mm", fontSize = 12.sp, color = subtle)
             }
-        }
-    }
-}
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
-@Composable
-private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
-    val s = vm.settings
-    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Settings", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            Text("Step size of the − / + buttons (hold to repeat)", fontSize = 13.sp, color = subtle, modifier = Modifier.padding(top = 6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (v in listOf(1f, 2f, 5f)) Chip("${v.roundToInt()} mm", vm.stepMm == v) { vm.changeStepMm(v) }
+            }
+
             ToggleRow("Auto-rotate images to fit", s.autoRotate) { vm.settings = s.copy(autoRotate = it) }
             ToggleRow("Reorder for tighter fit (Tight pack)", s.reorder) { vm.settings = s.copy(reorder = it) }
             ToggleRow("Tiny page numbers on the PDF", s.pageNumbers) { vm.settings = s.copy(pageNumbers = it) }
@@ -687,12 +695,40 @@ private fun CStep(label: String, value: Float, lo: Float, hi: Float, step: Float
     }
 }
 
+/**
+ * Tap = one step. Hold = keeps stepping: first slowly, then faster the longer it is held.
+ * [onStep] is re-read on every step, so it always works from the latest value.
+ */
 @Composable
-private fun StepButton(t: String, enabled: Boolean, onClick: () -> Unit) {
-    OutlinedButton(
-        onClick = onClick, enabled = enabled, modifier = Modifier.size(38.dp),
-        contentPadding = PaddingValues(0.dp), shape = RoundedCornerShape(10.dp),
-    ) { Text(t, fontSize = 18.sp) }
+private fun StepButton(t: String, enabled: Boolean, onStep: () -> Unit) {
+    val stepNow by rememberUpdatedState(onStep)
+    val enabledNow by rememberUpdatedState(enabled)
+    val haptic = LocalHapticFeedback.current
+    val cs = MaterialTheme.colorScheme
+    Box(
+        Modifier.size(38.dp).clip(RoundedCornerShape(10.dp))
+            .border(1.dp, cs.outline.copy(alpha = if (enabled) 1f else 0.4f), RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(onPress = {
+                    if (!enabledNow) return@detectTapGestures
+                    stepNow(); haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    coroutineScope {
+                        val repeater = launch {
+                            delay(450)
+                            var n = 0
+                            while (isActive && enabledNow) {
+                                stepNow(); haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                n++
+                                delay(if (n < 6) 200L else if (n < 16) 100L else 50L)
+                            }
+                        }
+                        tryAwaitRelease()
+                        repeater.cancel()
+                    }
+                })
+            },
+        contentAlignment = Alignment.Center,
+    ) { Text(t, fontSize = 18.sp, color = cs.onBackground.copy(alpha = if (enabled) 1f else 0.4f)) }
 }
 
 @Composable
