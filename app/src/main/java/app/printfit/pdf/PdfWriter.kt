@@ -85,11 +85,13 @@ class PdfWriter(output: OutputStream) {
     fun page(
         widthPt: Float, heightPt: Float, draws: List<Draw>,
         label: String? = null, labelSizePt: Float = 6f, labelBaselinePt: Float = 10f,
+        marks: String = "",
     ) {
         val sb = StringBuilder()
         for ((i, d) in draws.withIndex()) {
             sb.append("q ${d.ops} /Im$i Do Q\n")
         }
+        sb.append(marks)
         if (label != null) {
             val x = (widthPt - helveticaWidth(label) * labelSizePt) / 2f
             sb.append("BT /F1 ${n(labelSizePt)} Tf 0.5 g ${n(x)} ${n(labelBaselinePt)} Td ($label) Tj ET\n")

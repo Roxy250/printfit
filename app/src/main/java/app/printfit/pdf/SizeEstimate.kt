@@ -10,6 +10,8 @@ class Est(
     val rawW: Int, val rawH: Int, val totalRot: Int,
     val cl: Float, val ct: Float, val cr: Float, val cb: Float,
     val jpeg: Boolean, val bytes: Long,
+    /** Identifies the picture; copies of it are counted once. 0 = unknown, always counted. */
+    val key: Long = 0L,
 )
 
 /**
@@ -22,10 +24,12 @@ object SizeEstimate {
     fun estimate(items: List<Est>, placements: List<Placement>, o: ExportOptions): Result {
         var total = 2_000L * max(1, Layouter.pageCount(placements)) + 1_000L
         var exact = true
+        val seen = HashSet<Pair<Long, Boolean>>()
         for (pl in placements) {
             val e = items.getOrNull(pl.index) ?: continue
             val dpi = Exporter.effectiveDpi(e.rawW, e.totalRot, e.cl, e.ct, e.cr, e.cb, pl)
             val down = o.dpiCap > 0 && dpi > o.dpiCap * 1.05f
+            if (e.key != 0L && !seen.add(e.key to down)) continue
             if (e.jpeg && !down) {
                 total += e.bytes
             } else {

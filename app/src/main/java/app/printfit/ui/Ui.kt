@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -78,6 +79,10 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalDensity
+import app.printfit.layout.CutMarks
+import app.printfit.layout.FileNames
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -150,7 +155,9 @@ fun PrintFitApp(vm: AppViewModel) {
     val ctx: Context = LocalContext.current
     val s = vm.settings
     val items = vm.items
-    val dims = remember(items) { items.map { it.dim } }
+    // One entry per printed copy (and centre-cropped in Fixed size mode): what the layout, preview and PDF all use.
+    val shown = remember(items, s) { expandItems(items, s) }
+    val dims = remember(shown) { shown.map { it.dim } }
     val rs = remember(dims, s) { Layouter.resolve(dims, s) }
     val placements = remember(dims, rs) { Layouter.layout(dims, rs) }
     val pages = Layouter.pageCount(placements)
@@ -160,6 +167,9 @@ fun PrintFitApp(vm: AppViewModel) {
     var pendingShare by remember { mutableStateOf(false) }
     var tab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    var showTemplates by remember { mutableStateOf(false) }
+    var dragId by remember { mutableStateOf<Long?>(null) }
+    val haptic = LocalHapticFeedback.current
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.addUris(it) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
@@ -180,6 +190,15 @@ fun PrintFitApp(vm: AppViewModel) {
         if (saved != null && saved.autoShare) {
             ctx.startActivity(shareIntent(saved.uri))
             vm.shareConsumed()
+        }
+    }
+
+    // Open Android's print dialog once the PDF for printing is ready.
+    val job = vm.printJob
+    LaunchedEffect(job) {
+        if (job != null) {
+            try { startPrint(ctx, job.file, job.name) } catch (e: Exception) { vm.message = "Cannot open printing: ${e.message}" }
+            vm.printConsumed()
         }
     }
 
@@ -232,14 +251,15 @@ fun PrintFitApp(vm: AppViewModel) {
     if (editingId != null && editing == null) editingId = null
     if (editing != null) ItemEditor(vm, editing, s.mode == Mode.SHELF) { editingId = null }
     if (showSettings) SettingsSheet(vm) { showSettings = false }
+    if (showTemplates) TemplatesSheet(vm) { showTemplates = false }
 
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
     val version = remember {
         @Suppress("DEPRECATION")
         try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
     }
-    val est = remember(items, placements, vm.exportOpts) {
-        SizeEstimate.estimate(items.map { it.toEst() }, placements, vm.exportOpts)
+    val est = remember(shown, placements, vm.exportOpts) {
+        SizeEstimate.estimate(shown.map { it.toEst() }, placements, vm.exportOpts)
     }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
       Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
@@ -266,14 +286,14 @@ fun PrintFitApp(vm: AppViewModel) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
         // ---- Preview + slim page counter
-        Preview(vm, placements, pageIdx, pages, rs, empty = items.isEmpty()) { picker.launch(arrayOf("image/*")) }
+        Preview(vm, shown, placements, pageIdx, pages, rs, empty = items.isEmpty()) { picker.launch(arrayOf("image/*")) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "‹", Modifier.clickable(enabled = pageIdx > 0) { pageIdx-- }.padding(horizontal = 8.dp, vertical = 2.dp),
                 fontSize = 18.sp, color = if (pageIdx > 0) MaterialTheme.colorScheme.onBackground else subtle.copy(alpha = 0.3f),
             )
             val info = if (items.isEmpty()) "No images yet · ${rs.page.name} · v$version"
-            else "Page ${pageIdx + 1}/$pages · ${items.size} images · ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled · " +
+            else "Page ${pageIdx + 1}/$pages · ${shown.size} images · ${(Layouter.fill(placements, rs) * 100).roundToInt()}% filled · " +
                 "${SizeEstimate.format(est)} · ${rs.page.name} · v$version"
             // One line on any phone: the text shrinks a little (never below 8.5 sp) instead of wrapping.
             BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -304,31 +324,54 @@ fun PrintFitApp(vm: AppViewModel) {
                             contentPadding = PaddingValues(horizontal = 14.dp),
                         ) { Text("+ Add images") }
                         OutlinedButton(
+                            onClick = { showTemplates = true }, shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) { Text("Templates") }
+                        OutlinedButton(
                             onClick = { showSettings = true }, shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp),
                         ) { Text("Settings") }
                     }
                     if (items.isNotEmpty()) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Tap an image to crop, flip, rotate or resize it", Modifier.weight(1f), fontSize = 12.sp, color = subtle)
+                            Text("Tap an image to edit it · press and hold, then drag to reorder", Modifier.weight(1f), fontSize = 12.sp, color = subtle)
                             TextButton(
                                 onClick = { vm.clear() }, modifier = Modifier.height(32.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) { Text("Clear all", fontSize = 13.sp) }
                         }
+                        if (items.size > 1 && s.mode == Mode.SHELF && s.reorder)
+                            Text("Tight pack reorders images to save paper. Turn that off in Settings to keep your order.", fontSize = 11.sp, color = subtle)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(items, key = { it.id }) { item ->
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    val stepPx = with(LocalDensity.current) { 80.dp.toPx() } // thumbnail 72 dp + 8 dp gap
                                     Image(
                                         vm.display(item).asImageBitmap(), null,
-                                        Modifier.size(72.dp).clip(RoundedCornerShape(8.dp))
+                                        Modifier.size(72.dp).alpha(if (dragId == item.id) 0.55f else 1f)
+                                            .clip(RoundedCornerShape(8.dp))
                                             .background(MaterialTheme.colorScheme.surfaceVariant)
-                                            .clickable { editingId = item.id },
+                                            .clickable { editingId = item.id }
+                                            .pointerInput(item.id) {
+                                                var acc = 0f
+                                                detectDragGesturesAfterLongPress(
+                                                    onDragStart = { acc = 0f; dragId = item.id; haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                                    onDragEnd = { dragId = null },
+                                                    onDragCancel = { dragId = null },
+                                                    onDrag = { change, d ->
+                                                        change.consume()
+                                                        acc += d.x
+                                                        while (acc > stepPx) { vm.moveBy(item.id, 1); acc -= stepPx }
+                                                        while (acc < -stepPx) { vm.moveBy(item.id, -1); acc += stepPx }
+                                                    },
+                                                )
+                                            },
                                         contentScale = ContentScale.Fit,
                                     )
                                     val tag = buildList {
                                         if (item.id in dupIds) add("duplicate")
                                         if (!item.crop.isFull) add("cropped")
+                                        if (item.copies > 1) add("×${item.copies}")
                                     }.joinToString(" · ")
                                     if (tag.isNotEmpty()) Text(tag, fontSize = 10.sp, color = subtle)
                                 }
@@ -341,28 +384,49 @@ fun PrintFitApp(vm: AppViewModel) {
                     // Two toggle buttons; each shows the current choice and a tap switches to the other one.
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
-                            onClick = { vm.settings = s.copy(mode = if (s.mode == Mode.SHELF) Mode.GRID else Mode.SHELF) },
+                            onClick = {
+                                vm.settings = s.copy(mode = when (s.mode) { Mode.SHELF -> Mode.GRID; Mode.GRID -> Mode.FIXED; Mode.FIXED -> Mode.SHELF })
+                            },
                             shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 16.dp),
-                        ) { Text(if (s.mode == Mode.SHELF) "Tight pack ⇄" else "Grid ⇄") }
+                        ) { Text(when (s.mode) { Mode.SHELF -> "Tight pack ⇄"; Mode.GRID -> "Grid ⇄"; Mode.FIXED -> "Fixed size ⇄" }) }
                         OutlinedButton(
                             onClick = { vm.settings = s.copy(landscape = !s.landscape, autoOrientation = false) },
                             shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 16.dp),
                         ) { Text(if (s.landscape) "Landscape ⇄" else "Portrait ⇄") }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (s.mode == Mode.SHELF) {
-                            CStep("Image size", s.shelfSizeMm, 20f, 250f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(shelfSizeMm = it) }
-                            CStep("Gap", s.gapMm, 0f, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
-                        } else {
-                            CStep("Columns", s.cols.toFloat(), 1f, 6f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(cols = it.roundToInt()) }
-                            CStep("Rows", s.rows.toFloat(), 1f, 8f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(rows = it.roundToInt()) }
+                    val minGap = if (s.cutMarks) CutMarks.MIN_GAP_MM else 0f
+                    if (s.mode == Mode.FIXED) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for ((label, wh) in FIXED_PRESETS)
+                                Chip(label, abs(s.fixedW - wh.first) < 0.05f && abs(s.fixedH - wh.second) < 0.05f) {
+                                    vm.settings = s.copy(fixedW = wh.first, fixedH = wh.second)
+                                }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CStep("Width", s.fixedW, 10f, 400f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(fixedW = it) }
+                            CStep("Height", s.fixedH, 10f, 400f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(fixedH = it) }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (s.mode == Mode.SHELF) {
+                                CStep("Image size", s.shelfSizeMm, 20f, 250f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(shelfSizeMm = it) }
+                                CStep("Gap", s.gapMm.coerceAtLeast(minGap), minGap, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
+                            } else {
+                                CStep("Columns", s.cols.toFloat(), 1f, 6f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(cols = it.roundToInt()) }
+                                CStep("Rows", s.rows.toFloat(), 1f, 8f, 1f, "", Modifier.weight(1f)) { vm.settings = s.copy(rows = it.roundToInt()) }
+                            }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CStep("Margin", s.marginMm, PageNumber.MIN_MARGIN_MM, 30f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(marginMm = it) }
-                        if (s.mode == Mode.GRID) CStep("Gap", s.gapMm, 0f, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
+                        if (s.mode != Mode.SHELF) CStep("Gap", s.gapMm.coerceAtLeast(minGap), minGap, 20f, vm.stepMm, " mm", Modifier.weight(1f)) { vm.settings = s.copy(gapMm = it) }
                         else Spacer(Modifier.weight(1f))
                     }
+                    ToggleRow("Corner cut marks", s.cutMarks) {
+                        vm.settings = s.copy(cutMarks = it, gapMm = if (it) s.gapMm.coerceAtLeast(CutMarks.MIN_GAP_MM) else s.gapMm)
+                    }
+                    if (s.mode == Mode.FIXED)
+                        Text("Each image is centre-cropped to the exact size. Crop an image first to choose which part is kept.", fontSize = 12.sp, color = subtle)
                 }
 
                 else -> {
@@ -376,7 +440,12 @@ fun PrintFitApp(vm: AppViewModel) {
                             enabled = items.isNotEmpty() && vm.progress == null,
                             onClick = { trySave(true) }, shape = RoundedCornerShape(10.dp),
                         ) { Text("Save & share") }
+                        OutlinedButton(
+                            enabled = items.isNotEmpty() && vm.progress == null,
+                            onClick = { vm.print() }, shape = RoundedCornerShape(10.dp),
+                        ) { Text("Print") }
                     }
+                    if (items.isNotEmpty()) Text("In the print dialog choose Actual size / 100% so the size stays exact.", fontSize = 12.sp, color = subtle)
                 }
             }
         }
@@ -386,6 +455,62 @@ fun PrintFitApp(vm: AppViewModel) {
 }
 
 // ------------------------------------------------------------------ bottom sheets
+
+/** Common print-shop sizes for Fixed size mode: label to (width, height) in mm. */
+private val FIXED_PRESETS = listOf(
+    "Passport 35×45" to (35f to 45f),
+    "2×2 in" to (51f to 51f),
+    "Stamp 20×25" to (20f to 25f),
+    "ID card" to (85.6f to 54f),
+    "9×13" to (90f to 130f),
+    "10×15" to (100f to 150f),
+    "13×18" to (130f to 180f),
+)
+
+private fun describe(s: LayoutSettings): String {
+    val mode = when (s.mode) { Mode.SHELF -> "Tight pack"; Mode.GRID -> "Grid ${s.cols}×${s.rows}"; Mode.FIXED -> "${fmt(s.fixedW)}×${fmt(s.fixedH)} mm" }
+    return "${s.page.name} ${if (s.landscape) "landscape" else "portrait"} · $mode · margin ${fmt(s.marginMm)} · gap ${fmt(s.gapMm)}" +
+        if (s.cutMarks) " · marks" else ""
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TemplatesSheet(vm: AppViewModel, onClose: () -> Unit) {
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    var name by remember { mutableStateOf("") }
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp).navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Templates", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            Text("Save the current paper, mode, size, margin, gap and marks, and bring them back in one tap.", fontSize = 12.sp, color = subtle)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, singleLine = true,
+                    label = { Text("Template name") }, modifier = Modifier.weight(1f),
+                )
+                Button(
+                    enabled = name.isNotBlank(), shape = RoundedCornerShape(10.dp),
+                    onClick = { vm.saveTemplate(name); name = "" },
+                ) { Text("Save") }
+            }
+            Text(describe(vm.settings), fontSize = 12.sp, color = subtle)
+            if (vm.templates.isEmpty()) {
+                Text("No templates yet.", fontSize = 13.sp, color = subtle, modifier = Modifier.padding(top = 8.dp))
+            }
+            for (t in vm.templates) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).clickable { vm.applyTemplate(t); onClose() }.padding(vertical = 6.dp)) {
+                        Text(t.name, fontSize = 15.sp)
+                        Text(describe(t.settings), fontSize = 12.sp, color = subtle)
+                    }
+                    TextButton(onClick = { vm.deleteTemplate(t.name) }) { Text("Delete") }
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -420,8 +545,20 @@ private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
                 for (v in listOf(1f, 2f, 5f)) Chip("${v.roundToInt()} mm", vm.stepMm == v) { vm.changeStepMm(v) }
             }
 
+            Text("File name of saved PDFs", fontSize = 13.sp, color = subtle, modifier = Modifier.padding(top = 6.dp))
+            var tpl by remember { mutableStateOf(vm.fileTemplate) }
+            OutlinedTextField(
+                value = tpl, onValueChange = { tpl = it; vm.changeFileTemplate(it) }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                supportingText = { Text("Use {date} {time} {n} (images) {pages} {paper}", fontSize = 11.sp) },
+            )
+            Text(
+                "Example: " + FileNames.build(tpl, java.time.LocalDateTime.now(), 6, 1, s.page.name),
+                fontSize = 12.sp, color = subtle,
+            )
+
             ToggleRow("Auto-rotate images to fit", s.autoRotate) { vm.settings = s.copy(autoRotate = it) }
-            ToggleRow("Reorder for tighter fit (Tight pack)", s.reorder) { vm.settings = s.copy(reorder = it) }
+            ToggleRow("Reorder for tighter fit (Tight pack only)", s.reorder) { vm.settings = s.copy(reorder = it) }
             ToggleRow("Tiny page numbers on the PDF", s.pageNumbers) { vm.settings = s.copy(pageNumbers = it) }
             ToggleRow("Suggest landscape when it saves pages", vm.askLandscape) { vm.changeAskLandscape(it) }
 
@@ -442,13 +579,13 @@ private fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
 
 @Composable
 private fun Preview(
-    vm: AppViewModel, placements: List<Placement>, pageIdx: Int, pages: Int, s: LayoutSettings,
+    vm: AppViewModel, items: List<Item>, placements: List<Placement>, pageIdx: Int, pages: Int, s: LayoutSettings,
     empty: Boolean, onEmptyClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
     val numPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF808080.toInt(); textAlign = Paint.Align.CENTER } }
-    val items = vm.items
+    val markPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF000000.toInt(); style = Paint.Style.STROKE } }
     Box(
         Modifier.fillMaxWidth().background(cs.surfaceVariant, RoundedCornerShape(12.dp)).padding(8.dp)
             .then(if (empty) Modifier.clickable { onEmptyClick() } else Modifier),
@@ -477,6 +614,13 @@ private fun Preview(
                     c.rotate(pl.packRot.toFloat())
                     c.drawBitmap(bmp, src, RectF(-bw / 2, -bh / 2, bw / 2, bh / 2), paint)
                     c.restore()
+                }
+                if (s.cutMarks) {
+                    markPaint.strokeWidth = maxOf(1f, 0.106f * k) // about 0.3 pt, like the PDF
+                    for (pl in placements) {
+                        if (pl.page != pageIdx) continue
+                        for (sg in CutMarks.segments(pl)) c.drawLine(sg[0] * k, sg[1] * k, sg[2] * k, sg[3] * k, markPaint)
+                    }
                 }
                 if (s.showPageNumbers && !empty) {
                     numPaint.textSize = PageNumber.SIZE_PT * 25.4f / 72f * k
@@ -569,9 +713,14 @@ private fun ItemEditor(vm: AppViewModel, item: Item, shelfMode: Boolean, onClose
                     }
                 }
                 Text(
-                    if (shelfMode) "Leave empty to use the global size." else "Used in Tight pack mode only (Grid fits images to cells).",
+                    if (shelfMode) "Leave empty to use the global size." else "Used in Tight pack mode only (Grid and Fixed size fit images to cells).",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Bottom) {
+                    CStep("Copies", item.copies.toFloat(), 1f, 99f, 1f, "", Modifier.width(170.dp)) { vm.setCopies(item.id, it.roundToInt()) }
+                    OutlinedButton(onClick = { vm.fillPage(item.id) }, shape = RoundedCornerShape(10.dp)) { Text("Fill a page") }
+                }
             }
         }
     }
@@ -689,7 +838,7 @@ private fun CStep(label: String, value: Float, lo: Float, hi: Float, step: Float
         Text(label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(verticalAlignment = Alignment.CenterVertically) {
             StepButton("−", enabled = value > lo) { onChange((value - step).coerceAtLeast(lo)) }
-            Text("${value.roundToInt()}$unit", Modifier.weight(1f), textAlign = TextAlign.Center, fontSize = 14.sp)
+            Text("${fmt(value)}$unit", Modifier.weight(1f), textAlign = TextAlign.Center, fontSize = 14.sp)
             StepButton("+", enabled = value < hi) { onChange((value + step).coerceAtMost(hi)) }
         }
     }

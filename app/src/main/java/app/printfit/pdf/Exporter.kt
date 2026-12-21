@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
+import app.printfit.layout.CutMarks
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.layout.PageNumber
@@ -19,6 +20,7 @@ import java.util.zip.DeflaterOutputStream
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** How pixels are stored when an image has to be re-encoded (resized to the DPI cap or not a plain JPEG). */
 enum class Reencode(val label: String, val jpegQuality: Int) {
@@ -68,13 +70,18 @@ object Exporter {
         val pwPt = settings.pageW * PdfWriter.MM_TO_PT
         val phPt = settings.pageH * PdfWriter.MM_TO_PT
         val byPage = placements.groupBy { it.page }
+        // Copies of one picture share a single embedded image (the file is read and stored once).
+        val embedded = HashMap<String, Int>()
         var done = 0
         for (p in 0 until pages) {
             val draws = ArrayList<PdfWriter.Draw>()
             for (pl in byPage[p].orEmpty()) {
                 val it = items[pl.index]
                 val effDpi = effectiveDpi(it.rawW, it.totalRot, it.cl, it.ct, it.cr, it.cb, pl)
-                val imgId = embed(cr, pdf, it, effDpi, opts)
+                val down = opts.dpiCap > 0 && effDpi > opts.dpiCap * 1.05f
+                val imgId = embedded.getOrPut("${it.uri}|${if (down) effDpi.roundToInt().toString() else "raw"}") {
+                    embed(cr, pdf, it, effDpi, opts)
+                }
                 val w = pl.w * PdfWriter.MM_TO_PT
                 val h = pl.h * PdfWriter.MM_TO_PT
                 val x = pl.x * PdfWriter.MM_TO_PT
@@ -84,9 +91,24 @@ object Exporter {
                 onProgress(++done, placements.size)
             }
             val label = if (settings.showPageNumbers) "${p + 1} / $pages" else null
-            pdf.page(pwPt, phPt, draws, label, PageNumber.SIZE_PT, PageNumber.BASELINE_FROM_BOTTOM_MM * PdfWriter.MM_TO_PT)
+            pdf.page(
+                pwPt, phPt, draws, label, PageNumber.SIZE_PT, PageNumber.BASELINE_FROM_BOTTOM_MM * PdfWriter.MM_TO_PT,
+                if (settings.cutMarks) markOps(byPage[p].orEmpty(), phPt) else "",
+            )
         }
         pdf.finish()
+    }
+
+    private fun f(v: Float): String = String.format(java.util.Locale.US, "%.3f", v)
+
+    /** Hairline black corner marks for every placement on a page (PDF origin is bottom-left). */
+    private fun markOps(pls: List<Placement>, phPt: Float): String {
+        val sb = StringBuilder("q 0 G 0.3 w\n")
+        for (pl in pls) for (sg in CutMarks.segments(pl)) {
+            sb.append("${f(sg[0] * PdfWriter.MM_TO_PT)} ${f(phPt - sg[1] * PdfWriter.MM_TO_PT)} m ")
+            sb.append("${f(sg[2] * PdfWriter.MM_TO_PT)} ${f(phPt - sg[3] * PdfWriter.MM_TO_PT)} l S\n")
+        }
+        return sb.append("Q\n").toString()
     }
 
     private fun embed(cr: ContentResolver, pdf: PdfWriter, it: ExportItem, effDpi: Float, o: ExportOptions): Int {

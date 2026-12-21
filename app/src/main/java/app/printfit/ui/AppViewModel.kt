@@ -18,6 +18,9 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.printfit.layout.Dim
+import app.printfit.layout.FileNames
+import app.printfit.layout.Mode
+import app.printfit.layout.Placement
 import app.printfit.layout.LayoutSettings
 import app.printfit.layout.Layouter
 import app.printfit.pdf.ExportItem
@@ -29,9 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDateTime
 
 /** Crop as fractions (0..1) of the rotated+flipped picture, measured from its top-left. */
 data class Crop(val l: Float = 0f, val t: Float = 0f, val r: Float = 1f, val b: Float = 1f) {
@@ -62,15 +63,40 @@ data class Item(
     /** File size in bytes and whether it is a JPEG (used for the PDF size estimate). */
     val bytes: Long = 0L,
     val jpeg: Boolean = false,
+    /** How many times this picture is printed (each copy takes its own place on the page). */
+    val copies: Int = 1,
 ) {
     val totalRot: Int get() = (exifRot + userRot) % 360
     private val rotW: Float get() = if (totalRot % 180 == 0) rawW.toFloat() else rawH.toFloat()
     private val rotH: Float get() = if (totalRot % 180 == 0) rawH.toFloat() else rawW.toFloat()
 
-    fun toEst() = Est(rawW, rawH, totalRot, crop.l, crop.t, crop.r, crop.b, jpeg, bytes)
+    fun toEst() = Est(rawW, rawH, totalRot, crop.l, crop.t, crop.r, crop.b, jpeg, bytes, id)
+
+    /** The user's crop, trimmed around its centre to the aspect w/h (what "Fixed size" mode prints). */
+    fun coverCrop(target: Float): Crop {
+        val a = (rotW * crop.w) / (rotH * crop.h) // current crop aspect
+        return if (a > target) {
+            val nw = crop.w * target / a
+            val m = (crop.w - nw) / 2f
+            Crop(crop.l + m, crop.t, crop.r - m, crop.b)
+        } else {
+            val nh = crop.h * a / target
+            val m = (crop.h - nh) / 2f
+            Crop(crop.l, crop.t + m, crop.r, crop.b - m)
+        }
+    }
 
     /** Size the layout engine sees: rotated picture, then cropped. */
     val dim: Dim get() = Dim(rotW * crop.w, rotH * crop.h, sizeMm)
+}
+
+/**
+ * The pictures exactly as the layout, preview, size estimate and PDF see them: one entry per copy,
+ * and in Fixed size mode each one centre-cropped to the chosen size.
+ */
+fun expandItems(items: List<Item>, s: LayoutSettings): List<Item> = items.flatMap { i ->
+    val eff = if (s.mode == Mode.FIXED) i.copy(crop = i.coverCrop(s.fixedW / s.fixedH)) else i
+    List(i.copies.coerceAtLeast(1)) { eff }
 }
 
 class Saved(val uri: Uri, val name: String, val autoShare: Boolean)
@@ -78,8 +104,24 @@ class Saved(val uri: Uri, val name: String, val autoShare: Boolean)
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     var items by mutableStateOf(listOf<Item>())
         private set
-    var settings by mutableStateOf(LayoutSettings())
-    var exportOpts by mutableStateOf(ExportOptions())
+    private val prefs = app.getSharedPreferences("printfit", android.content.Context.MODE_PRIVATE)
+
+    // Paper, mode, margin, gap, orientation and PDF quality are remembered between launches.
+    private var settingsState by mutableStateOf(Store.loadSettings(prefs.getString("settings", null)))
+    var settings: LayoutSettings
+        get() = settingsState
+        set(v) {
+            settingsState = v
+            prefs.edit().putString("settings", Store.toJson(v).toString()).apply()
+        }
+
+    private var exportState by mutableStateOf(Store.loadExport(prefs.getInt("dpiCap", 0), prefs.getString("reencode", null)))
+    var exportOpts: ExportOptions
+        get() = exportState
+        set(v) {
+            exportState = v
+            prefs.edit().putInt("dpiCap", v.dpiCap).putString("reencode", v.reencode.name).apply()
+        }
     var progress by mutableStateOf<Pair<Int, Int>?>(null)
         private set
     var message by mutableStateOf<String?>(null)
@@ -90,8 +132,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var nextId = 1L
 
-    private val prefs = app.getSharedPreferences("printfit", android.content.Context.MODE_PRIVATE)
-
     /** Step of the mm steppers (1, 2 or 5), kept between launches. */
     var stepMm by mutableStateOf(prefs.getFloat("stepMm", 5f))
         private set
@@ -100,6 +140,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         stepMm = v
         prefs.edit().putFloat("stepMm", v).apply()
     }
+
+    /** File name pattern for saved PDFs, see [FileNames]. */
+    var fileTemplate by mutableStateOf(prefs.getString("fileTpl", null) ?: FileNames.DEFAULT)
+        private set
+
+    fun changeFileTemplate(v: String) {
+        fileTemplate = v
+        prefs.edit().putString("fileTpl", v).apply()
+    }
+
+    var templates by mutableStateOf(Store.loadTemplates(prefs.getString("templates", null)))
+        private set
+
+    private fun persistTemplates() { prefs.edit().putString("templates", Store.templatesToJson(templates)).apply() }
+
+    /** Saves the current layout settings under [name] (same name = replace). */
+    fun saveTemplate(name: String) {
+        val n = name.trim()
+        if (n.isEmpty()) return
+        templates = templates.filter { it.name != n } + Template(n, settings)
+        persistTemplates()
+    }
+
+    fun deleteTemplate(name: String) {
+        templates = templates.filter { it.name != name }
+        persistTemplates()
+    }
+
+    fun applyTemplate(t: Template) { settings = t.settings }
 
     /** Whether to suggest landscape when it needs fewer pages ("Don't ask again" turns this off for good). */
     var askLandscape by mutableStateOf(prefs.getBoolean("askLandscape", true))
@@ -212,6 +281,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun flipV(id: Long) = update(id) { it.copy(flipV = !it.flipV, crop = it.crop.flipV()) }
     fun setCrop(id: Long, c: Crop) = update(id) { it.copy(crop = c) }
     fun setSize(id: Long, mm: Float?) = update(id) { it.copy(sizeMm = mm) }
+    fun setCopies(id: Long, n: Int) = update(id) { it.copy(copies = n.coerceIn(1, 99)) }
+
+    /** Sets the copies of one picture to as many as fit on a single page with the current layout. */
+    fun fillPage(id: Long) {
+        val item = items.firstOrNull { it.id == id } ?: return
+        val s = settings
+        val d = expandItems(listOf(item.copy(copies = 1)), s).first().dim
+        var n = 1
+        while (n < 99 && Layouter.pageCount(Layouter.layout(List(n + 1) { d }, s)) <= 1) n++
+        setCopies(id, n)
+    }
+
+    /** Moves a picture [delta] places in the list (drag to reorder). */
+    fun moveBy(id: Long, delta: Int) {
+        val from = items.indexOfFirst { it.id == id }
+        if (from < 0) return
+        val to = (from + delta).coerceIn(0, items.lastIndex)
+        if (to == from) return
+        val l = items.toMutableList()
+        l.add(to, l.removeAt(from))
+        items = l
+    }
+
     fun remove(id: Long) { items = items.filter { it.id != id } }
     fun clear() { items = emptyList() }
 
@@ -232,24 +324,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ export
 
-    /** Writes the PDF to Documents/PrintFit (visible in Files / Gallery apps), optionally opening the share sheet. */
-    fun save(share: Boolean) {
-        val snapshot = items
-        if (snapshot.isEmpty()) return
-        val dims = snapshot.map { it.dim }
-        val s = Layouter.resolve(dims, settings) // fixes automatic orientation, same as the preview
-        val opts = exportOpts
+    private class Prepared(
+        val items: List<ExportItem>, val placements: List<Placement>, val s: LayoutSettings,
+        val opts: ExportOptions, val pages: Int, val count: Int,
+    )
+
+    /** Same layout as the preview: copies expanded, orientation resolved. */
+    private fun prepare(): Prepared? {
+        if (items.isEmpty()) return null
+        val shown = expandItems(items, settings)
+        val dims = shown.map { it.dim }
+        val s = Layouter.resolve(dims, settings)
         val placements = Layouter.layout(dims, s)
-        val exportItems = snapshot.map { i ->
+        val ex = shown.map { i ->
             ExportItem(i.uri, i.rawW, i.rawH, i.totalRot, i.flipH, i.flipV, i.crop.l, i.crop.t, i.crop.r, i.crop.b)
         }
-        progress = 0 to snapshot.size
+        return Prepared(ex, placements, s, exportOpts, Layouter.pageCount(placements), shown.size)
+    }
+
+    private fun write(p: Prepared, out: java.io.OutputStream) {
+        val cr = getApplication<Application>().contentResolver
+        Exporter.export(cr, p.items, p.placements, p.s, p.opts, out) { d, t -> progress = d to t }
+    }
+
+    private fun pdfName(p: Prepared): String = FileNames.build(fileTemplate, LocalDateTime.now(), p.count, p.pages, p.s.page.name)
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var f = File(dir, name)
+        var n = 2
+        val base = name.removeSuffix(".pdf")
+        while (f.exists()) f = File(dir, "${base}_${n++}.pdf")
+        return f
+    }
+
+    /** Writes the PDF to Documents/PrintFit (visible in Files / Gallery apps), optionally opening the share sheet. */
+    fun save(share: Boolean) {
+        val p = prepare() ?: return
+        progress = 0 to p.count
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val app = getApplication<Application>()
                 val cr = app.contentResolver
-                val name = "PrintFit_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".pdf"
-                val report = { d: Int, t: Int -> progress = d to t }
+                var name = pdfName(p)
                 val uri: Uri
                 if (Build.VERSION.SDK_INT >= 29) {
                     val v = ContentValues().apply {
@@ -260,9 +376,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val u = cr.insert(MediaStore.Files.getContentUri("external"), v) ?: error("Cannot create file")
                     try {
-                        (cr.openOutputStream(u) ?: error("Cannot open output")).use {
-                            Exporter.export(cr, exportItems, placements, s, opts, it, report)
-                        }
+                        (cr.openOutputStream(u) ?: error("Cannot open output")).use { write(p, it) }
                     } catch (e: Throwable) {
                         cr.delete(u, null, null)
                         throw e
@@ -273,8 +387,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     @Suppress("DEPRECATION")
                     val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "PrintFit")
                     dir.mkdirs()
-                    val f = File(dir, name)
-                    f.outputStream().use { Exporter.export(cr, exportItems, placements, s, opts, it, report) }
+                    val f = uniqueFile(dir, name)
+                    name = f.name
+                    f.outputStream().use { write(p, it) }
                     MediaScannerConnection.scanFile(app, arrayOf(f.path), arrayOf("application/pdf"), null)
                     uri = FileProvider.getUriForFile(app, app.packageName + ".files", f)
                 }
@@ -288,6 +403,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** A PDF ready to hand to Android's print dialog (written to the app's cache, not to Documents). */
+    class PrintJob(val file: File, val name: String)
+
+    var printJob by mutableStateOf<PrintJob?>(null)
+        private set
+
+    fun print() {
+        val p = prepare() ?: return
+        progress = 0 to p.count
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val f = File(getApplication<Application>().cacheDir, "print.pdf")
+                f.outputStream().use { write(p, it) }
+                printJob = PrintJob(f, pdfName(p).removeSuffix(".pdf"))
+            } catch (e: Throwable) {
+                message = "Print failed: ${e.message}"
+            } finally {
+                progress = null
+            }
+        }
+    }
+
+    fun printConsumed() { printJob = null }
 
     /** Call after the share sheet has been opened so it is not opened again on recomposition. */
     fun shareConsumed() { saved = saved?.let { Saved(it.uri, it.name, false) } }
